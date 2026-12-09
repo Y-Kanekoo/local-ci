@@ -69,14 +69,18 @@ def _tool_available(args: list[str], cwd: Path, env: dict[str, str]) -> bool:
     return shutil.which(executable, path=env.get("PATH")) is not None
 
 
-def _child_env(job: Job) -> dict[str, str]:
-    env = dict(os.environ)
+def _remove_virtualenv_from_path(env: dict[str, str]) -> None:
     virtual_env = env.get("VIRTUAL_ENV")
     if virtual_env and "PATH" in env:
         virtual_bin = os.path.normpath(os.path.join(virtual_env, "bin"))
         env["PATH"] = os.pathsep.join(
             part for part in env["PATH"].split(os.pathsep) if os.path.normpath(part) != virtual_bin
         )
+
+
+def _child_env(job: Job) -> dict[str, str]:
+    env = dict(os.environ)
+    _remove_virtualenv_from_path(env)
     for name in (
         "VIRTUAL_ENV",
         "VIRTUAL_ENV_PROMPT",
