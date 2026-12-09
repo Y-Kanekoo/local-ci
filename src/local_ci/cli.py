@@ -286,10 +286,7 @@ def _stage_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="local-ci", description="Mac 上で CI を実行します")
-    commands = parser.add_subparsers(dest="command", required=True)
-    run_parser = commands.add_parser("run", help="専用 worktree で実行")
+def _run_options(run_parser: argparse.ArgumentParser) -> None:
     run_parser.add_argument("repo", type=Path)
     ref_group = run_parser.add_mutually_exclusive_group()
     ref_group.add_argument("--ref")
@@ -302,6 +299,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--quiet", action="store_true", help="進捗表示を抑制")
     _stage_options(run_parser)
     _output_options(run_parser)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="local-ci", description="Mac 上で CI を実行します")
+    commands = parser.add_subparsers(dest="command", required=True)
+    _run_options(commands.add_parser("run", help="専用 worktree で実行"))
     plan_parser = commands.add_parser("plan", help="ジョブの実行計画を表示")
     plan_parser.add_argument("repo", type=Path)
     plan_parser.add_argument("--ref")
