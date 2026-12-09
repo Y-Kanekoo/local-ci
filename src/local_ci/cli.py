@@ -361,92 +361,106 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_command(args: argparse.Namespace) -> int:
+    only = set(args.only.split(",")) if args.only else None
+    skip = set(args.skip.split(",")) if args.skip else None
+    result = run(
+        args.repo,
+        args.ref,
+        args.pr,
+        only,
+        skip,
+        args.keep_worktree,
+        args.report,
+        args.dry_run_report,
+        args.quiet,
+        stages=parse_stages(args.stage),
+        fail_fast=True if args.fail_fast else None,
+    )
+    print(f"{result['repo']}: {result['status']} ({result['run_dir']})")
+    if args.output or args.discord:
+        _publish([result], args, _global_config())
+    return 0 if result["status"] == "success" else 1
+
+
+def _plan_command(args: argparse.Namespace) -> int:
+    result = plan(args.repo, args.ref)
+    stages = parse_stages(args.stage)
+    if stages is not None:
+        result["jobs"] = [
+            job for job in result["jobs"] if job["stage"] in stages or job["stage"] == "setup"
+        ]
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"{result['repo']} ({result['ref']}, {result['sha'][:7]})")
+        print(f"config_source: {result['config_source']}")
+        print(f"fail_fast: {str(result['fail_fast']).lower()}")
+        for phase in ("before", "jobs", "after"):
+            for job in result[phase]:
+                reason = f" [skip: {job['skip_reason']}]" if job["skip"] else ""
+                print(
+                    f"{job['name']} | {job['kind']} | {job['workdir']} | "
+                    f"{' ; '.join(job['run'])} | stage={job['stage']}{reason}"
+                )
+    return 0
+
+
+def _compare_command(args: argparse.Namespace) -> int:
+    comparison = compare_module.compare(
+        args.repo,
+        args.base,
+        args.head,
+        args.config,
+        parse_stages(args.stage),
+        args.quiet,
+    )
+    if args.output:
+        written = compare_module.write_output(Path(args.output), comparison)
+        print(f"比較結果を書き出しました: {written}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(comparison, ensure_ascii=False, indent=2))
+    else:
+        print(compare_module.render_markdown(comparison), end="")
+    return 0 if comparison["status"] == "ok" else 1
+
+
+def _logs_command(args: argparse.Namespace) -> int:
+    root = home() / "runs" / Path(args.repo).name
+    dirs = (
+        sorted((item for item in root.iterdir() if item.is_dir()), reverse=True)
+        if root.exists()
+        else []
+    )
+    if not dirs:
+        raise ValueError("実行結果が見つかりません")
+    print((dirs[0] / "summary.md").read_text(encoding="utf-8"))
+    return 0
+
+
+def _cron_command(_args: argparse.Namespace) -> int:
+    executable = shutil.which("local-ci") or str(Path(sys.argv[0]).resolve())
+    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    print(f"*/15 * * * * PATH={path} {shlex.quote(executable)} watch --once")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "run":
-            only = set(args.only.split(",")) if args.only else None
-            skip = set(args.skip.split(",")) if args.skip else None
-            result = run(
-                args.repo,
-                args.ref,
-                args.pr,
-                only,
-                skip,
-                args.keep_worktree,
-                args.report,
-                args.dry_run_report,
-                args.quiet,
-                stages=parse_stages(args.stage),
-                fail_fast=True if args.fail_fast else None,
-            )
-            print(f"{result['repo']}: {result['status']} ({result['run_dir']})")
-            if args.output or args.discord:
-                _publish([result], args, _global_config())
-            return 0 if result["status"] == "success" else 1
-        if args.command == "plan":
-            result = plan(args.repo, args.ref)
-            stages = parse_stages(args.stage)
-            if stages is not None:
-                result["jobs"] = [
-                    job
-                    for job in result["jobs"]
-                    if job["stage"] in stages or job["stage"] == "setup"
-                ]
-            if args.json:
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-            else:
-                print(f"{result['repo']} ({result['ref']}, {result['sha'][:7]})")
-                print(f"config_source: {result['config_source']}")
-                print(f"fail_fast: {str(result['fail_fast']).lower()}")
-                for phase in ("before", "jobs", "after"):
-                    for job in result[phase]:
-                        reason = f" [skip: {job['skip_reason']}]" if job["skip"] else ""
-                        print(
-                            f"{job['name']} | {job['kind']} | {job['workdir']} | "
-                            f"{' ; '.join(job['run'])} | stage={job['stage']}{reason}"
-                        )
-            return 0
-        if args.command == "compare":
-            comparison = compare_module.compare(
-                args.repo,
-                args.base,
-                args.head,
-                args.config,
-                parse_stages(args.stage),
-                args.quiet,
-            )
-            if args.output:
-                written = compare_module.write_output(Path(args.output), comparison)
-                print(f"比較結果を書き出しました: {written}", file=sys.stderr)
-            if args.json:
-                print(json.dumps(comparison, ensure_ascii=False, indent=2))
-            else:
-                print(compare_module.render_markdown(comparison), end="")
-            return 0 if comparison["status"] == "ok" else 1
-        if args.command == "logs":
-            root = home() / "runs" / Path(args.repo).name
-            dirs = (
-                sorted((item for item in root.iterdir() if item.is_dir()), reverse=True)
-                if root.exists()
-                else []
-            )
-            if not dirs:
-                raise ValueError("実行結果が見つかりません")
-            print((dirs[0] / "summary.md").read_text(encoding="utf-8"))
-            return 0
-        if args.command == "run-all":
-            return _run_all(args)
-        if args.command == "watch":
-            return _watch(args)
-        if args.command == "launchd":
-            return _launchd(args)
-        if args.command == "cron":
-            executable = shutil.which("local-ci") or str(Path(sys.argv[0]).resolve())
-            path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            print(f"*/15 * * * * PATH={path} {shlex.quote(executable)} watch --once")
-            return 0
+        handler = {
+            "run": _run_command,
+            "plan": _plan_command,
+            "compare": _compare_command,
+            "logs": _logs_command,
+            "run-all": _run_all,
+            "watch": _watch,
+            "launchd": _launchd,
+            "cron": _cron_command,
+        }.get(args.command)
+        if handler is not None:
+            return handler(args)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(Redactor().redact(f"エラー: {error}"), file=sys.stderr)
         return 1
