@@ -42,6 +42,33 @@ def _remote(repo: Path) -> str:
     return f"{match.group(1)}/{match.group(2)}"
 
 
+def _comment_lines(result: dict[str, object], run_dir: Path) -> list[str]:
+    lines = [
+        MARKER,
+        f"## local-ci: {result['status']}",
+        "",
+        f"コミット: `{result['sha']}`",
+        "",
+        "| ジョブ | 結果 | 秒 |",
+        "|---|---|---:|",
+    ]
+    entries = [*result.get("hooks", []), *result["jobs"]]
+    for job in entries:
+        status = (
+            "failed (allowed)"
+            if job["status"] == "failed" and job.get("allow_failure")
+            else job["status"]
+        )
+        lines.append(f"| {job['name']} | {status} | {job['duration']} |")
+    for job in entries:
+        if job["status"] in {"failed", "timeout"}:
+            path = Path(job["log_path"])
+            tail = path.read_text(encoding="utf-8").splitlines()[-40:]
+            lines.extend(["", f"### {job['name']} のログ末尾", "```text", *tail, "```"])
+    lines.extend(["", f"ローカルログ: `{run_dir}`"])
+    return lines
+
+
 class Reporter:
     def __init__(
         self, repo: Path, sha: str, pr: int | None, mode: str, dry_run: bool, redactor: Redactor
@@ -103,29 +130,7 @@ class Reporter:
                 self.redactor.redact(f"警告: GitHub 報告に失敗しました: {error}"), file=sys.stderr
             )
             return
-        lines = [
-            MARKER,
-            f"## local-ci: {result['status']}",
-            "",
-            f"コミット: `{result['sha']}`",
-            "",
-            "| ジョブ | 結果 | 秒 |",
-            "|---|---|---:|",
-        ]
-        entries = [*result.get("hooks", []), *result["jobs"]]
-        for job in entries:
-            status = (
-                "failed (allowed)"
-                if job["status"] == "failed" and job.get("allow_failure")
-                else job["status"]
-            )
-            lines.append(f"| {job['name']} | {status} | {job['duration']} |")
-        for job in entries:
-            if job["status"] in {"failed", "timeout"}:
-                path = Path(job["log_path"])
-                tail = path.read_text(encoding="utf-8").splitlines()[-40:]
-                lines.extend(["", f"### {job['name']} のログ末尾", "```text", *tail, "```"])
-        lines.extend(["", f"ローカルログ: `{run_dir}`"])
+        lines = _comment_lines(result, run_dir)
         body = self.redactor.redact("\n".join(lines))
         if self.dry_run:
             print(body)

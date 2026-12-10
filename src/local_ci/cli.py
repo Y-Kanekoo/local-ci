@@ -125,6 +125,73 @@ def _run_all(args: argparse.Namespace) -> int:
     return 0 if summary["status"] == "success" else 1
 
 
+def _watch_repo(
+    repo: Path,
+    branches: list[str],
+    report: str,
+    state: dict[str, str],
+    state_path: Path,
+) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
+    try:
+        output = subprocess.run(
+            ["gh", "pr", "list", "--json", "number,headRefOid,headRefName"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        prs = json.loads(output.stdout)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(
+            Redactor().redact(f"警告: {repo.name} の PR 取得に失敗: {error}"),
+            file=sys.stderr,
+        )
+        prs = []
+    for pr in prs:
+        key = f"{repo}:pr:{pr['number']}"
+        sha = pr["headRefOid"]
+        if state.get(key) == sha:
+            continue
+        try:
+            result = run(repo, pr=pr["number"], report=report)
+            state[key] = sha
+            results.append(result)
+            print(f"{repo.name} PR #{pr['number']}: {result['status']}")
+        except Exception as error:
+            print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
+            results.append(_error_result(repo.name, error))
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    for branch in branches:
+        try:
+            git(repo, "fetch", "origin", branch)
+            sha = git(repo, "rev-parse", "FETCH_HEAD^{commit}")
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(
+                Redactor().redact(f"警告: {repo.name} の {branch} を取得できません: {error}"),
+                file=sys.stderr,
+            )
+            continue
+        key = f"{repo}:branch:{branch}"
+        if state.get(key) != sha:
+            try:
+                result = run(repo, ref=sha, report=report)
+                state[key] = sha
+                results.append(result)
+                print(f"{repo.name} {branch}: {result['status']}")
+            except Exception as error:
+                print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
+                results.append(_error_result(repo.name, error))
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+    return results
+
+
 def _watch(args: argparse.Namespace) -> int:
     import time
 
@@ -144,64 +211,7 @@ def _watch(args: argparse.Namespace) -> int:
         for repo in repos:
             if not (repo / ".git").exists():
                 continue
-            try:
-                output = subprocess.run(
-                    ["gh", "pr", "list", "--json", "number,headRefOid,headRefName"],
-                    cwd=repo,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                prs = json.loads(output.stdout)
-            except (OSError, subprocess.CalledProcessError, ValueError) as error:
-                print(
-                    Redactor().redact(f"警告: {repo.name} の PR 取得に失敗: {error}"),
-                    file=sys.stderr,
-                )
-                prs = []
-            for pr in prs:
-                key = f"{repo}:pr:{pr['number']}"
-                sha = pr["headRefOid"]
-                if state.get(key) == sha:
-                    continue
-                try:
-                    result = run(repo, pr=pr["number"], report=report)
-                    state[key] = sha
-                    cycle.append(result)
-                    print(f"{repo.name} PR #{pr['number']}: {result['status']}")
-                except Exception as error:
-                    print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
-                    cycle.append(_error_result(repo.name, error))
-                state_path.parent.mkdir(parents=True, exist_ok=True)
-                state_path.write_text(
-                    json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-                )
-            for branch in branches:
-                try:
-                    git(repo, "fetch", "origin", branch)
-                    sha = git(repo, "rev-parse", "FETCH_HEAD^{commit}")
-                except (OSError, subprocess.CalledProcessError) as error:
-                    print(
-                        Redactor().redact(
-                            f"警告: {repo.name} の {branch} を取得できません: {error}"
-                        ),
-                        file=sys.stderr,
-                    )
-                    continue
-                key = f"{repo}:branch:{branch}"
-                if state.get(key) != sha:
-                    try:
-                        result = run(repo, ref=sha, report=report)
-                        state[key] = sha
-                        cycle.append(result)
-                        print(f"{repo.name} {branch}: {result['status']}")
-                    except Exception as error:
-                        print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
-                        cycle.append(_error_result(repo.name, error))
-                    state_path.parent.mkdir(parents=True, exist_ok=True)
-                    state_path.write_text(
-                        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-                    )
+            cycle.extend(_watch_repo(repo, branches, report, state, state_path))
         if cycle:
             _publish(cycle, args, config, latest=True)
         if args.once:
@@ -276,10 +286,7 @@ def _stage_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="local-ci", description="Mac 上で CI を実行します")
-    commands = parser.add_subparsers(dest="command", required=True)
-    run_parser = commands.add_parser("run", help="専用 worktree で実行")
+def _run_options(run_parser: argparse.ArgumentParser) -> None:
     run_parser.add_argument("repo", type=Path)
     ref_group = run_parser.add_mutually_exclusive_group()
     ref_group.add_argument("--ref")
@@ -292,6 +299,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--quiet", action="store_true", help="進捗表示を抑制")
     _stage_options(run_parser)
     _output_options(run_parser)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="local-ci", description="Mac 上で CI を実行します")
+    commands = parser.add_subparsers(dest="command", required=True)
+    _run_options(commands.add_parser("run", help="専用 worktree で実行"))
     plan_parser = commands.add_parser("plan", help="ジョブの実行計画を表示")
     plan_parser.add_argument("repo", type=Path)
     plan_parser.add_argument("--ref")
@@ -348,92 +361,106 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_command(args: argparse.Namespace) -> int:
+    only = set(args.only.split(",")) if args.only else None
+    skip = set(args.skip.split(",")) if args.skip else None
+    result = run(
+        args.repo,
+        args.ref,
+        args.pr,
+        only,
+        skip,
+        args.keep_worktree,
+        args.report,
+        args.dry_run_report,
+        args.quiet,
+        stages=parse_stages(args.stage),
+        fail_fast=True if args.fail_fast else None,
+    )
+    print(f"{result['repo']}: {result['status']} ({result['run_dir']})")
+    if args.output or args.discord:
+        _publish([result], args, _global_config())
+    return 0 if result["status"] == "success" else 1
+
+
+def _plan_command(args: argparse.Namespace) -> int:
+    result = plan(args.repo, args.ref)
+    stages = parse_stages(args.stage)
+    if stages is not None:
+        result["jobs"] = [
+            job for job in result["jobs"] if job["stage"] in stages or job["stage"] == "setup"
+        ]
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"{result['repo']} ({result['ref']}, {result['sha'][:7]})")
+        print(f"config_source: {result['config_source']}")
+        print(f"fail_fast: {str(result['fail_fast']).lower()}")
+        for phase in ("before", "jobs", "after"):
+            for job in result[phase]:
+                reason = f" [skip: {job['skip_reason']}]" if job["skip"] else ""
+                print(
+                    f"{job['name']} | {job['kind']} | {job['workdir']} | "
+                    f"{' ; '.join(job['run'])} | stage={job['stage']}{reason}"
+                )
+    return 0
+
+
+def _compare_command(args: argparse.Namespace) -> int:
+    comparison = compare_module.compare(
+        args.repo,
+        args.base,
+        args.head,
+        args.config,
+        parse_stages(args.stage),
+        args.quiet,
+    )
+    if args.output:
+        written = compare_module.write_output(Path(args.output), comparison)
+        print(f"比較結果を書き出しました: {written}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(comparison, ensure_ascii=False, indent=2))
+    else:
+        print(compare_module.render_markdown(comparison), end="")
+    return 0 if comparison["status"] == "ok" else 1
+
+
+def _logs_command(args: argparse.Namespace) -> int:
+    root = home() / "runs" / Path(args.repo).name
+    dirs = (
+        sorted((item for item in root.iterdir() if item.is_dir()), reverse=True)
+        if root.exists()
+        else []
+    )
+    if not dirs:
+        raise ValueError("実行結果が見つかりません")
+    print((dirs[0] / "summary.md").read_text(encoding="utf-8"))
+    return 0
+
+
+def _cron_command(_args: argparse.Namespace) -> int:
+    executable = shutil.which("local-ci") or str(Path(sys.argv[0]).resolve())
+    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    print(f"*/15 * * * * PATH={path} {shlex.quote(executable)} watch --once")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "run":
-            only = set(args.only.split(",")) if args.only else None
-            skip = set(args.skip.split(",")) if args.skip else None
-            result = run(
-                args.repo,
-                args.ref,
-                args.pr,
-                only,
-                skip,
-                args.keep_worktree,
-                args.report,
-                args.dry_run_report,
-                args.quiet,
-                stages=parse_stages(args.stage),
-                fail_fast=True if args.fail_fast else None,
-            )
-            print(f"{result['repo']}: {result['status']} ({result['run_dir']})")
-            if args.output or args.discord:
-                _publish([result], args, _global_config())
-            return 0 if result["status"] == "success" else 1
-        if args.command == "plan":
-            result = plan(args.repo, args.ref)
-            stages = parse_stages(args.stage)
-            if stages is not None:
-                result["jobs"] = [
-                    job
-                    for job in result["jobs"]
-                    if job["stage"] in stages or job["stage"] == "setup"
-                ]
-            if args.json:
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-            else:
-                print(f"{result['repo']} ({result['ref']}, {result['sha'][:7]})")
-                print(f"config_source: {result['config_source']}")
-                print(f"fail_fast: {str(result['fail_fast']).lower()}")
-                for phase in ("before", "jobs", "after"):
-                    for job in result[phase]:
-                        reason = f" [skip: {job['skip_reason']}]" if job["skip"] else ""
-                        print(
-                            f"{job['name']} | {job['kind']} | {job['workdir']} | "
-                            f"{' ; '.join(job['run'])} | stage={job['stage']}{reason}"
-                        )
-            return 0
-        if args.command == "compare":
-            comparison = compare_module.compare(
-                args.repo,
-                args.base,
-                args.head,
-                args.config,
-                parse_stages(args.stage),
-                args.quiet,
-            )
-            if args.output:
-                written = compare_module.write_output(Path(args.output), comparison)
-                print(f"比較結果を書き出しました: {written}", file=sys.stderr)
-            if args.json:
-                print(json.dumps(comparison, ensure_ascii=False, indent=2))
-            else:
-                print(compare_module.render_markdown(comparison), end="")
-            return 0 if comparison["status"] == "ok" else 1
-        if args.command == "logs":
-            root = home() / "runs" / Path(args.repo).name
-            dirs = (
-                sorted((item for item in root.iterdir() if item.is_dir()), reverse=True)
-                if root.exists()
-                else []
-            )
-            if not dirs:
-                raise ValueError("実行結果が見つかりません")
-            print((dirs[0] / "summary.md").read_text(encoding="utf-8"))
-            return 0
-        if args.command == "run-all":
-            return _run_all(args)
-        if args.command == "watch":
-            return _watch(args)
-        if args.command == "launchd":
-            return _launchd(args)
-        if args.command == "cron":
-            executable = shutil.which("local-ci") or str(Path(sys.argv[0]).resolve())
-            path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            print(f"*/15 * * * * PATH={path} {shlex.quote(executable)} watch --once")
-            return 0
+        handler = {
+            "run": _run_command,
+            "plan": _plan_command,
+            "compare": _compare_command,
+            "logs": _logs_command,
+            "run-all": _run_all,
+            "watch": _watch,
+            "launchd": _launchd,
+            "cron": _cron_command,
+        }.get(args.command)
+        if handler is not None:
+            return handler(args)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(Redactor().redact(f"エラー: {error}"), file=sys.stderr)
         return 1

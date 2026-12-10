@@ -11,8 +11,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TextIO
 
 from local_ci.config import STAGE_ORDER, STAGES, Config, Job, command_args, load_config
 from local_ci.notify import FAILED, stage_summary
@@ -69,14 +70,18 @@ def _tool_available(args: list[str], cwd: Path, env: dict[str, str]) -> bool:
     return shutil.which(executable, path=env.get("PATH")) is not None
 
 
-def _child_env(job: Job) -> dict[str, str]:
-    env = dict(os.environ)
+def _remove_virtualenv_from_path(env: dict[str, str]) -> None:
     virtual_env = env.get("VIRTUAL_ENV")
     if virtual_env and "PATH" in env:
         virtual_bin = os.path.normpath(os.path.join(virtual_env, "bin"))
         env["PATH"] = os.pathsep.join(
             part for part in env["PATH"].split(os.pathsep) if os.path.normpath(part) != virtual_bin
         )
+
+
+def _child_env(job: Job) -> dict[str, str]:
+    env = dict(os.environ)
+    _remove_virtualenv_from_path(env)
     for name in (
         "VIRTUAL_ENV",
         "VIRTUAL_ENV_PROMPT",
@@ -114,6 +119,20 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def _write_complete_lines(pending: str, log: TextIO, redactor: Redactor) -> tuple[str, bool, bool]:
+    browser_missing = False
+    webserver_failed = False
+    while "\n" in pending:
+        line, pending = pending.split("\n", 1)
+        if "Executable doesn't exist" in line or "playwright install" in line:
+            browser_missing = True
+        if "config.webServer" in line:
+            webserver_failed = True
+        log.write(redactor.feed_line(line + "\n"))
+        log.flush()
+    return pending, browser_missing, webserver_failed
 
 
 def _execute(
@@ -155,14 +174,11 @@ def _execute(
                     selector.unregister(key.fileobj)
                     continue
                 pending += decoder.decode(chunk)
-                while "\n" in pending:
-                    line, pending = pending.split("\n", 1)
-                    if "Executable doesn't exist" in line or "playwright install" in line:
-                        browser_missing = True
-                    if "config.webServer" in line:
-                        webserver_failed = True
-                    log.write(redactor.feed_line(line + "\n"))
-                    log.flush()
+                pending, chunk_browser_missing, chunk_webserver_failed = _write_complete_lines(
+                    pending, log, redactor
+                )
+                browser_missing = browser_missing or chunk_browser_missing
+                webserver_failed = webserver_failed or chunk_webserver_failed
         pending += decoder.decode(b"", final=True)
         if pending:
             if "config.webServer" in pending:
@@ -188,6 +204,31 @@ def _execute(
 
 def _safe_log_name(name: str) -> str:
     return "".join(char if char.isalnum() or char in "-_." else "__" for char in name) + ".log"
+
+
+def _expand_command(command: str, template: dict[str, str]) -> str:
+    for key, value in template.items():
+        command = command.replace("{" + key + "}", shlex.quote(value))
+    return command
+
+
+def _record_playwright_diagnostics(
+    job: Job,
+    result: dict[str, object],
+    log: TextIO,
+    browser_missing: bool,
+    webserver_failed: bool,
+) -> None:
+    status = result["status"]
+    if job.kind == "e2e" and status == "failed" and browser_missing:
+        log.write(
+            "Playwright のブラウザが未導入です。"
+            "setup で npx playwright install chromium を指定してください。\n"
+        )
+    if job.kind == "e2e" and status in {"failed", "timeout"} and webserver_failed:
+        result["hint"] = (
+            "webServer 起動失敗の場合は DB 等の依存サービスを before フックで起動してください"
+        )
 
 
 def _run_job(
@@ -232,8 +273,7 @@ def _run_job(
                     env = _child_env(job)
                     for command in job.run:
                         if template:
-                            for key, value in template.items():
-                                command = command.replace("{" + key + "}", shlex.quote(value))
+                            command = _expand_command(command, template)
                         remaining = job.timeout - (time.monotonic() - start)
                         if remaining <= 0:
                             result["status"] = "timeout"
@@ -243,20 +283,9 @@ def _run_job(
                             command, cwd, env, remaining, log, redactor
                         )
                         result["status"], result["exit_code"] = status, code
-                        if job.kind == "e2e" and status == "failed" and browser_missing:
-                            log.write(
-                                "Playwright のブラウザが未導入です。"
-                                "setup で npx playwright install chromium を指定してください。\n"
-                            )
-                        if (
-                            job.kind == "e2e"
-                            and status in {"failed", "timeout"}
-                            and webserver_failed
-                        ):
-                            result["hint"] = (
-                                "webServer 起動失敗の場合は DB 等の依存サービスを "
-                                "before フックで起動してください"
-                            )
+                        _record_playwright_diagnostics(
+                            job, result, log, browser_missing, webserver_failed
+                        )
                         if status != "success":
                             break
                 except ValueError as error:
@@ -427,8 +456,8 @@ def run(
     repo = Path(git(repo, "rev-parse", "--show-toplevel"))
     sha, label = resolve_sha(repo, ref, pr)
     short = sha[:7]
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    unique = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    stamp = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S")
+    unique = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S-%f")
     root = home()
     run_dir = root / "runs" / repo_name(repo) / f"{stamp}-{short}"
     if run_dir.exists():
