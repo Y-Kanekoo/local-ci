@@ -15,6 +15,7 @@ import json
 import subprocess
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -186,16 +187,24 @@ def _head_config(repo: Path, head: str, directory: Path) -> Path | None:
     return path
 
 
+@dataclass(frozen=True, kw_only=True)
+class CompareOptions:
+    config_path: Path | None = None
+    stages: set[str] | None = None
+    quiet: bool = False
+
+
 def compare(
     repo: Path,
     base: str,
     head: str = "HEAD",
-    config_path: Path | None = None,
-    stages: set[str] | None = None,
-    quiet: bool = False,
+    *,
+    options: CompareOptions | None = None,
     runner: RunFunc = run,
 ) -> dict[str, Any]:
     """base と head を同じ設定・fail_fast 無効で実行し、比較結果を返す。"""
+    options = options or CompareOptions()
+    config_path = options.config_path
     repo = Path(git(repo.expanduser().resolve(), "rev-parse", "--show-toplevel"))
     with tempfile.TemporaryDirectory(prefix="local-ci-compare-") as temp:
         label = "自動検出（各コミット）"
@@ -218,8 +227,8 @@ def compare(
                 runner(
                     repo,
                     ref=ref,
-                    quiet=quiet,
-                    stages=stages,
+                    quiet=options.quiet,
+                    stages=options.stages,
                     fail_fast=False,
                     config_path=chosen,
                 )
