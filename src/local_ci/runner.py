@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
@@ -456,7 +456,7 @@ def run(
     repo = Path(git(repo, "rev-parse", "--show-toplevel"))
     sha, label = resolve_sha(repo, ref, pr)
     short = sha[:7]
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S")
     unique = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     root = home()
     run_dir = root / "runs" / repo_name(repo) / f"{stamp}-{short}"
