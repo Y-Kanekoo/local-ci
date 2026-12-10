@@ -13,6 +13,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
 from local_ci.config import STAGE_ORDER, STAGES, Config, Job, command_args, load_config
 from local_ci.notify import FAILED, stage_summary
@@ -120,6 +121,20 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _write_complete_lines(pending: str, log: TextIO, redactor: Redactor) -> tuple[str, bool, bool]:
+    browser_missing = False
+    webserver_failed = False
+    while "\n" in pending:
+        line, pending = pending.split("\n", 1)
+        if "Executable doesn't exist" in line or "playwright install" in line:
+            browser_missing = True
+        if "config.webServer" in line:
+            webserver_failed = True
+        log.write(redactor.feed_line(line + "\n"))
+        log.flush()
+    return pending, browser_missing, webserver_failed
+
+
 def _execute(
     command: str, cwd: Path, env: dict[str, str], timeout: float, log, redactor: Redactor
 ) -> tuple[str, int | None, bool, bool]:
@@ -159,14 +174,11 @@ def _execute(
                     selector.unregister(key.fileobj)
                     continue
                 pending += decoder.decode(chunk)
-                while "\n" in pending:
-                    line, pending = pending.split("\n", 1)
-                    if "Executable doesn't exist" in line or "playwright install" in line:
-                        browser_missing = True
-                    if "config.webServer" in line:
-                        webserver_failed = True
-                    log.write(redactor.feed_line(line + "\n"))
-                    log.flush()
+                pending, chunk_browser_missing, chunk_webserver_failed = _write_complete_lines(
+                    pending, log, redactor
+                )
+                browser_missing = browser_missing or chunk_browser_missing
+                webserver_failed = webserver_failed or chunk_webserver_failed
         pending += decoder.decode(b"", final=True)
         if pending:
             if "config.webServer" in pending:
