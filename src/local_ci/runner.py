@@ -457,7 +457,7 @@ def run(
     sha, label = resolve_sha(repo, ref, pr)
     short = sha[:7]
     stamp = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S")
-    unique = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    unique = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S-%f")
     root = home()
     run_dir = root / "runs" / repo_name(repo) / f"{stamp}-{short}"
     if run_dir.exists():
