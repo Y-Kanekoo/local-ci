@@ -206,6 +206,31 @@ def _safe_log_name(name: str) -> str:
     return "".join(char if char.isalnum() or char in "-_." else "__" for char in name) + ".log"
 
 
+def _expand_command(command: str, template: dict[str, str]) -> str:
+    for key, value in template.items():
+        command = command.replace("{" + key + "}", shlex.quote(value))
+    return command
+
+
+def _record_playwright_diagnostics(
+    job: Job,
+    result: dict[str, object],
+    log: TextIO,
+    browser_missing: bool,
+    webserver_failed: bool,
+) -> None:
+    status = result["status"]
+    if job.kind == "e2e" and status == "failed" and browser_missing:
+        log.write(
+            "Playwright のブラウザが未導入です。"
+            "setup で npx playwright install chromium を指定してください。\n"
+        )
+    if job.kind == "e2e" and status in {"failed", "timeout"} and webserver_failed:
+        result["hint"] = (
+            "webServer 起動失敗の場合は DB 等の依存サービスを before フックで起動してください"
+        )
+
+
 def _run_job(
     job: Job,
     worktree: Path,
@@ -248,8 +273,7 @@ def _run_job(
                     env = _child_env(job)
                     for command in job.run:
                         if template:
-                            for key, value in template.items():
-                                command = command.replace("{" + key + "}", shlex.quote(value))
+                            command = _expand_command(command, template)
                         remaining = job.timeout - (time.monotonic() - start)
                         if remaining <= 0:
                             result["status"] = "timeout"
@@ -259,20 +283,9 @@ def _run_job(
                             command, cwd, env, remaining, log, redactor
                         )
                         result["status"], result["exit_code"] = status, code
-                        if job.kind == "e2e" and status == "failed" and browser_missing:
-                            log.write(
-                                "Playwright のブラウザが未導入です。"
-                                "setup で npx playwright install chromium を指定してください。\n"
-                            )
-                        if (
-                            job.kind == "e2e"
-                            and status in {"failed", "timeout"}
-                            and webserver_failed
-                        ):
-                            result["hint"] = (
-                                "webServer 起動失敗の場合は DB 等の依存サービスを "
-                                "before フックで起動してください"
-                            )
+                        _record_playwright_diagnostics(
+                            job, result, log, browser_missing, webserver_failed
+                        )
                         if status != "success":
                             break
                 except ValueError as error:
