@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from local_ci import cli
-from local_ci.compare import build_comparison, classify, compare, render_markdown
+from local_ci.compare import CompareOptions, build_comparison, classify, compare, render_markdown
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -62,7 +62,7 @@ def test_base_without_config_uses_head_config_and_same_jobs(tmp_path: Path) -> N
     base = _commit(repo, {"lint.py": NG, "unit.py": OK}, "設定なし")
     head = _commit(repo, {"lint.py": OK, ".local-ci.yml": CONFIG}, "設定と修正")
 
-    result = compare(repo, base, head, quiet=True)
+    result = compare(repo, base, head, options=CompareOptions(quiet=True))
 
     assert result["config"] == f"{head}:.local-ci.yml"
     assert [row["name"] for row in result["jobs"]] == ["lint", "unit"]
@@ -79,7 +79,7 @@ def test_fail_fast_is_disabled_so_later_stage_regression_is_visible(tmp_path: Pa
     base = _commit(repo, {"lint.py": OK, "unit.py": OK, ".local-ci.yml": CONFIG}, "base")
     head = _commit(repo, {"lint.py": NG, "unit.py": NG}, "壊す")
 
-    result = compare(repo, base, head, quiet=True)
+    result = compare(repo, base, head, options=CompareOptions(quiet=True))
 
     rows = {row["name"]: row for row in result["jobs"]}
     assert rows["unit"]["head"] == "failed"
@@ -96,7 +96,7 @@ def test_still_failing_is_not_a_regression(tmp_path: Path) -> None:
     base = _commit(repo, {"lint.py": OK, "unit.py": NG, ".local-ci.yml": CONFIG}, "base")
     head = _commit(repo, {"README.md": "x\n"}, "無関係な変更")
 
-    result = compare(repo, base, head, quiet=True)
+    result = compare(repo, base, head, options=CompareOptions(quiet=True))
 
     assert {row["name"]: row["category"] for row in result["jobs"]} == {
         "lint": "unchanged",
@@ -112,7 +112,7 @@ def test_explicit_config_overrides_head_config(tmp_path: Path) -> None:
     only_lint = tmp_path / "only-lint.yml"
     only_lint.write_text("jobs:\n  lint:\n    kind: lint\n    run: python3 lint.py\n")
 
-    result = compare(repo, base, head, config_path=only_lint, quiet=True)
+    result = compare(repo, base, head, options=CompareOptions(config_path=only_lint, quiet=True))
 
     assert [row["name"] for row in result["jobs"]] == ["lint"]
     assert result["status"] == "ok"
@@ -126,7 +126,7 @@ def test_external_config_is_used_when_head_has_none(tmp_path: Path) -> None:
     external.parent.mkdir(parents=True)
     external.write_text(CONFIG)
 
-    result = compare(repo, base, head, quiet=True)
+    result = compare(repo, base, head, options=CompareOptions(quiet=True))
 
     assert result["config"] == "LOCAL_CI_HOME/repos/repo.yml"
     assert {row["name"]: row["category"] for row in result["jobs"]} == {
@@ -140,7 +140,7 @@ def test_stage_filter_limits_both_runs(tmp_path: Path) -> None:
     base = _commit(repo, {"lint.py": OK, "unit.py": OK, ".local-ci.yml": CONFIG}, "base")
     head = _commit(repo, {"unit.py": NG}, "head")
 
-    result = compare(repo, base, head, stages={"static"}, quiet=True)
+    result = compare(repo, base, head, options=CompareOptions(stages={"static"}, quiet=True))
 
     assert [row["name"] for row in result["jobs"]] == ["lint"]
     assert result["status"] == "ok"

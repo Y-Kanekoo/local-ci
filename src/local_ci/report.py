@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from local_ci.security import Redactor
@@ -69,12 +70,16 @@ def _comment_lines(result: dict[str, object], run_dir: Path) -> list[str]:
     return lines
 
 
+@dataclass(eq=False, repr=False, match_args=False)
 class Reporter:
-    def __init__(
-        self, repo: Path, sha: str, pr: int | None, mode: str, dry_run: bool, redactor: Redactor
-    ) -> None:
-        self.repo, self.sha, self.pr = repo, sha, pr
-        self.mode, self.dry_run, self.redactor = mode, dry_run, redactor
+    repo: Path
+    sha: str
+    pr: int | None
+    mode: str
+    dry_run: bool
+    redactor: Redactor
+
+    def __post_init__(self) -> None:
         self.owner_repo: str | None = None
 
     def _owner_repo(self) -> str:

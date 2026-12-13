@@ -411,9 +411,11 @@ def _compare_command(args: argparse.Namespace) -> int:
         args.repo,
         args.base,
         args.head,
-        args.config,
-        parse_stages(args.stage),
-        args.quiet,
+        options=compare_module.CompareOptions(
+            config_path=args.config,
+            stages=parse_stages(args.stage),
+            quiet=args.quiet,
+        ),
     )
     if args.output:
         written = compare_module.write_output(Path(args.output), comparison)
