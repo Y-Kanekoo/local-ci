@@ -11,13 +11,47 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from local_ci.config import STAGE_ORDER, STAGES, Config, Job, command_args, load_config
 from local_ci.notify import FAILED, stage_summary
 from local_ci.security import Redactor
+
+if TYPE_CHECKING:
+    from local_ci.report import Reporter
+
+
+@dataclass(frozen=True)
+class _CommandEnvironment:
+    cwd: Path
+    env: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _JobContext:
+    worktree: Path
+    run_dir: Path
+    redactor: Redactor
+    template: dict[str, str] | None = None
+    progress_name: str | None = None
+    quiet: bool = False
+
+
+@dataclass(frozen=True)
+class _RunOptions:
+    only: set[str] | None = None
+    skip: set[str] | None = None
+    keep_worktree: bool = False
+    report: str = "none"
+    dry_run_report: bool = False
+    quiet: bool = False
+    progress_repo: bool = False
+    stages: set[str] | None = None
+    fail_fast: bool | None = None
+    config_path: Path | None = None
 
 
 def home() -> Path:
@@ -136,18 +170,18 @@ def _write_complete_lines(pending: str, log: TextIO, redactor: Redactor) -> tupl
 
 
 def _execute(
-    command: str, cwd: Path, env: dict[str, str], timeout: float, log, redactor: Redactor
+    command: str, environment: _CommandEnvironment, timeout: float, log: TextIO, redactor: Redactor
 ) -> tuple[str, int | None, bool, bool]:
     args = command_args(command)
-    if not _tool_available(args, cwd, env):
+    if not _tool_available(args, environment.cwd, environment.env):
         log.write(redactor.redact(f"ツールが見つかりません: {args[0]}\n"))
         return "skipped", None, False, False
     log.write(redactor.redact(f"$ {command}\n"))
     log.flush()
     process = subprocess.Popen(
         args,
-        cwd=cwd,
-        env=env,
+        cwd=environment.cwd,
+        env=environment.env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -233,15 +267,13 @@ def _record_playwright_diagnostics(
 
 def _run_job(
     job: Job,
-    worktree: Path,
-    run_dir: Path,
-    redactor: Redactor,
-    template: dict[str, str] | None = None,
+    context: _JobContext,
     forced_skip: str | None = None,
 ) -> dict[str, object]:
     start = time.monotonic()
+    redactor = context.redactor
     log_name = f"{job.kind}:{job.name}" if job.kind in {"before", "after"} else job.name
-    log_path = run_dir / _safe_log_name(log_name)
+    log_path = context.run_dir / _safe_log_name(log_name)
     result: dict[str, object] = {
         "name": job.name,
         "kind": job.kind,
@@ -264,23 +296,23 @@ def _run_job(
             result["skip_reason"] = reason
             log.write(redactor.redact(reason + "\n"))
         else:
-            cwd = (worktree / job.workdir).resolve()
-            if not cwd.is_relative_to(worktree.resolve()) or not cwd.is_dir():
+            cwd = (context.worktree / job.workdir).resolve()
+            if not cwd.is_relative_to(context.worktree.resolve()) or not cwd.is_dir():
                 result["status"] = "failed"
                 log.write("workdir が worktree 内のディレクトリではありません\n")
             else:
                 try:
-                    env = _child_env(job)
+                    environment = _CommandEnvironment(cwd, _child_env(job))
                     for command in job.run:
-                        if template:
-                            command = _expand_command(command, template)
+                        if context.template:
+                            command = _expand_command(command, context.template)
                         remaining = job.timeout - (time.monotonic() - start)
                         if remaining <= 0:
                             result["status"] = "timeout"
                             log.write("タイムアウトしました\n")
                             break
                         status, code, browser_missing, webserver_failed = _execute(
-                            command, cwd, env, remaining, log, redactor
+                            command, environment, remaining, log, redactor
                         )
                         result["status"], result["exit_code"] = status, code
                         _record_playwright_diagnostics(
@@ -351,11 +383,10 @@ def _summary(result: dict[str, object], redactor: Redactor) -> str:
     return redactor.redact("\n".join(lines) + "\n")
 
 
-def _progress(
-    job: Job, result: dict[str, object] | None, repo: str | None, quiet: bool, redactor: Redactor
-) -> None:
-    if quiet:
+def _progress(job: Job, result: dict[str, object] | None, context: _JobContext) -> None:
+    if context.quiet:
         return
+    repo = context.progress_name
     prefix = f"[local-ci] {repo}: " if repo else "[local-ci] "
     if result is None:
         message = f"{prefix}▶ {job.name}"
@@ -364,7 +395,7 @@ def _progress(
         symbol = "-" if status == "skipped" else "✓" if status == "success" else "✗"
         suffix = " failed (allowed)" if status == "failed" and job.allow_failure else ""
         message = f"{prefix}{symbol} {job.name} ({result['duration']:.1f}s){suffix}"
-    print(redactor.redact(message), file=sys.stderr, flush=True)
+    print(context.redactor.redact(message), file=sys.stderr, flush=True)
 
 
 def _planned_job(job: Job, worktree: Path) -> dict[str, object]:
@@ -427,34 +458,128 @@ def plan(repo: Path, ref: str | None = None) -> dict[str, object]:
                 git(repo, "worktree", "remove", "--force", str(worktree))
 
 
-def run(
-    repo: Path,
-    ref: str | None = None,
-    pr: int | None = None,
-    only: set[str] | None = None,
-    skip: set[str] | None = None,
-    keep_worktree: bool = False,
-    report: str = "none",
-    dry_run_report: bool = False,
-    quiet: bool = False,
-    progress_repo: bool = False,
-    stages: set[str] | None = None,
-    fail_fast: bool | None = None,
-    config_path: Path | None = None,
-) -> dict[str, object]:
-    """ref の専用 worktree でジョブを実行する。
+def _select_jobs(config: Config, options: _RunOptions) -> list[Job]:
+    only, skip, stages = options.only, options.skip, options.stages
+    selected = [
+        job
+        for job in config.jobs
+        if job.kind != "setup"
+        if (only is None or job.kind in only) and (skip is None or job.kind not in skip)
+        if stages is None or job.stage in stages
+    ]
+    jobs = [
+        job
+        for job in config.jobs
+        if (job.kind != "setup" and job in selected)
+        or (
+            job.kind == "setup"
+            and (skip is None or "setup" not in skip)
+            and (selected or (only is None and stages is None) or (only and "setup" in only))
+        )
+    ]
+    if not jobs:
+        raise ValueError("実行対象のジョブが見つかりません")
+    return jobs
 
-    config_path を指定すると、ref の .local-ci.yml や外部設定の代わりにその設定を使う。
 
-    stages を指定すると、その段階（static・unit・api・e2e）のジョブと setup だけを実行する。
-    fail_fast（None なら設定の fail_fast）が真なら、許可されていない失敗が出た段階より
-    後の段階のジョブを理由付きでスキップする。同じ段階の残りのジョブは実行する。
-    """
-    if stages is not None and (not stages or set(stages) - set(STAGES)):
-        raise ValueError(f"stage は {', '.join(STAGES)} から指定してください")
-    repo = repo.expanduser().resolve()
-    repo = Path(git(repo, "rev-parse", "--show-toplevel"))
-    sha, label = resolve_sha(repo, ref, pr)
+def _run_before(
+    hooks: list[Job], context: _JobContext, results: list[dict[str, object]]
+) -> str | None:
+    forced_skip = None
+    for hook in hooks:
+        _progress(hook, None, context)
+        hook_result = _run_job(hook, context, forced_skip)
+        results.append(hook_result)
+        _progress(hook, hook_result, context)
+        if hook_result["status"] != "success":
+            forced_skip = "before フックが失敗したためスキップしました"
+    return forced_skip
+
+
+def _run_jobs(
+    jobs: list[Job],
+    context: _JobContext,
+    reporter: "Reporter",
+    result: dict[str, object],
+    before_skip: str | None,
+) -> None:
+    failed_stage: str | None = None
+    for job in jobs:
+        reporter.status(job.name, "pending", "ジョブを実行中")
+        _progress(job, None, context)
+        forced_skip = before_skip
+        if (
+            forced_skip is None
+            and failed_stage is not None
+            and STAGE_ORDER.get(job.stage, 99) > STAGE_ORDER.get(failed_stage, 99)
+        ):
+            forced_skip = f"前のステージ {failed_stage} が失敗したためスキップしました（fail_fast）"
+        job_result = _run_job(job, context, forced_skip)
+        result["jobs"].append(job_result)
+        if (
+            result["fail_fast"]
+            and failed_stage is None
+            and job_result["status"] in FAILED
+            and not job.allow_failure
+        ):
+            failed_stage = job.stage
+        _progress(job, job_result, context)
+        state = (
+            "success"
+            if job_result["status"] in {"success", "skipped"} or job.allow_failure
+            else "failure"
+        )
+        reporter.status(job.name, state, f"ジョブ結果: {job_result['status']}")
+    result["status"] = (
+        "failure"
+        if before_skip is not None
+        or any(
+            job["status"] in {"failed", "timeout"} and not job["allow_failure"]
+            for job in result["jobs"]
+        )
+        else "success"
+    )
+
+
+def _run_after(hooks: list[Job], context: _JobContext, results: list[dict[str, object]]) -> None:
+    for hook in hooks:
+        _progress(hook, None, context)
+        try:
+            hook_result = _run_job(hook, context)
+            results.append(hook_result)
+            _progress(hook, hook_result, context)
+        except Exception as error:
+            results.append(
+                {
+                    "name": hook.name,
+                    "kind": "after",
+                    "phase": "after",
+                    "status": "failed",
+                    "exit_code": None,
+                    "duration": 0.0,
+                    "log_path": str(context.run_dir / _safe_log_name(f"after:{hook.name}")),
+                    "allow_failure": False,
+                    "error": context.redactor.redact(str(error)),
+                }
+            )
+
+
+def _run_configured_jobs(
+    config: Config,
+    jobs: list[Job],
+    context: _JobContext,
+    reporter: "Reporter",
+    result: dict[str, object],
+) -> None:
+    try:
+        before_skip = _run_before(config.before, context, result["hooks"])
+        _run_jobs(jobs, context, reporter, result, before_skip)
+    finally:
+        result["stages"] = stage_summary(result["jobs"])
+        _run_after(config.after, context, result["hooks"])
+
+
+def _run_paths(repo: Path, sha: str) -> tuple[Path, Path, Path]:
     short = sha[:7]
     stamp = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S")
     unique = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S-%f")
@@ -465,6 +590,28 @@ def run(
     worktree = root / "worktrees" / f"{repo_name(repo)}-{short}-{unique}"
     run_dir.mkdir(parents=True)
     worktree.parent.mkdir(parents=True, exist_ok=True)
+    return root, run_dir, worktree
+
+
+def run(
+    repo: Path, ref: str | None = None, pr: int | None = None, *args, **kwargs
+) -> dict[str, object]:
+    """ref の専用 worktree でジョブを実行する。
+
+    config_path を指定すると、ref の .local-ci.yml や外部設定の代わりにその設定を使う。
+
+    stages を指定すると、その段階（static・unit・api・e2e）のジョブと setup だけを実行する。
+    fail_fast（None なら設定の fail_fast）が真なら、許可されていない失敗が出た段階より
+    後の段階のジョブを理由付きでスキップする。同じ段階の残りのジョブは実行する。
+    """
+    # 実行オプションは従来どおり位置引数でもキーワード引数でも受け取る。
+    options = _RunOptions(*args, **kwargs)
+    if options.stages is not None and (not options.stages or set(options.stages) - set(STAGES)):
+        raise ValueError(f"stage は {', '.join(STAGES)} から指定してください")
+    repo = repo.expanduser().resolve()
+    repo = Path(git(repo, "rev-parse", "--show-toplevel"))
+    sha, label = resolve_sha(repo, ref, pr)
+    root, run_dir, worktree = _run_paths(repo, sha)
     redactor = Redactor()
     result: dict[str, object] = {
         "repo": repo_name(repo),
@@ -481,120 +628,33 @@ def run(
     try:
         git(repo, "worktree", "add", "--detach", str(worktree), sha)
         created = True
-        config: Config = load_config(
-            worktree, root / "repos" / f"{repo_name(repo)}.yml", config_path
+        config = load_config(
+            worktree, root / "repos" / f"{repo_name(repo)}.yml", options.config_path
         )
         result["config_source"] = config.source
         template = {
             "repo": repo_name(repo),
             "sha": sha,
-            "short_sha": short,
+            "short_sha": sha[:7],
             "worktree": str(worktree),
         }
-        selected = [
-            job
-            for job in config.jobs
-            if job.kind != "setup"
-            if (only is None or job.kind in only) and (skip is None or job.kind not in skip)
-            if stages is None or job.stage in stages
-        ]
-        jobs = [
-            job
-            for job in config.jobs
-            if (job.kind != "setup" and job in selected)
-            or (
-                job.kind == "setup"
-                and (skip is None or "setup" not in skip)
-                and (selected or (only is None and stages is None) or (only and "setup" in only))
-            )
-        ]
-        if not jobs:
-            raise ValueError("実行対象のジョブが見つかりません")
+        jobs = _select_jobs(config, options)
         from local_ci.report import Reporter
 
-        reporter = Reporter(repo, sha, pr, report, dry_run_report, redactor)
+        reporter = Reporter(repo, sha, pr, options.report, options.dry_run_report, redactor)
         reporter.status("overall", "pending", "local-ci を実行中")
-        if config.setup and jobs and (skip is None or "setup" not in skip):
+        if config.setup and (options.skip is None or "setup" not in options.skip):
             jobs.insert(0, Job("setup", config.setup, "setup"))
-        progress_name = repo_name(repo) if progress_repo else None
-        stop_early = config.fail_fast if fail_fast is None else fail_fast
-        result["fail_fast"] = stop_early
-        failed_stage: str | None = None
-        before_failed = False
-        try:
-            for hook in config.before:
-                _progress(hook, None, progress_name, quiet, redactor)
-                hook_result = _run_job(
-                    hook,
-                    worktree,
-                    run_dir,
-                    redactor,
-                    template,
-                    "before フックが失敗したためスキップしました" if before_failed else None,
-                )
-                result["hooks"].append(hook_result)
-                _progress(hook, hook_result, progress_name, quiet, redactor)
-                if hook_result["status"] != "success":
-                    before_failed = True
-            for job in jobs:
-                reporter.status(job.name, "pending", "ジョブを実行中")
-                _progress(job, None, progress_name, quiet, redactor)
-                forced = None
-                if before_failed:
-                    forced = "before フックが失敗したためスキップしました"
-                elif failed_stage is not None and STAGE_ORDER.get(job.stage, 99) > STAGE_ORDER.get(
-                    failed_stage, 99
-                ):
-                    forced = (
-                        f"前のステージ {failed_stage} が失敗したためスキップしました（fail_fast）"
-                    )
-                job_result = _run_job(job, worktree, run_dir, redactor, template, forced)
-                result["jobs"].append(job_result)
-                if (
-                    stop_early
-                    and failed_stage is None
-                    and job_result["status"] in FAILED
-                    and not job.allow_failure
-                ):
-                    failed_stage = job.stage
-                _progress(job, job_result, progress_name, quiet, redactor)
-                state = (
-                    "success"
-                    if job_result["status"] in {"success", "skipped"} or job.allow_failure
-                    else "failure"
-                )
-                reporter.status(job.name, state, f"ジョブ結果: {job_result['status']}")
-            result["status"] = (
-                "failure"
-                if before_failed
-                or any(
-                    job["status"] in {"failed", "timeout"} and not job["allow_failure"]
-                    for job in result["jobs"]
-                )
-                else "success"
-            )
-        finally:
-            result["stages"] = stage_summary(result["jobs"])
-            for hook in config.after:
-                _progress(hook, None, progress_name, quiet, redactor)
-                try:
-                    hook_result = _run_job(hook, worktree, run_dir, redactor, template)
-                    result["hooks"].append(hook_result)
-                    _progress(hook, hook_result, progress_name, quiet, redactor)
-                except Exception as error:
-                    result["hooks"].append(
-                        {
-                            "name": hook.name,
-                            "kind": "after",
-                            "phase": "after",
-                            "status": "failed",
-                            "exit_code": None,
-                            "duration": 0.0,
-                            "log_path": str(run_dir / _safe_log_name(f"after:{hook.name}")),
-                            "allow_failure": False,
-                            "error": redactor.redact(str(error)),
-                        }
-                    )
+        context = _JobContext(
+            worktree,
+            run_dir,
+            redactor,
+            template,
+            progress_name=repo_name(repo) if options.progress_repo else None,
+            quiet=options.quiet,
+        )
+        result["fail_fast"] = config.fail_fast if options.fail_fast is None else options.fail_fast
+        _run_configured_jobs(config, jobs, context, reporter, result)
         reporter.status("overall", result["status"], f"local-ci: {result['status']}")
         reporter.comment(result, run_dir)
     except KeyboardInterrupt:
@@ -613,7 +673,7 @@ def run(
             encoding="utf-8",
         )
         (run_dir / "summary.md").write_text(_summary(result, redactor), encoding="utf-8")
-        if created and not keep_worktree:
+        if created and not options.keep_worktree:
             git(repo, "worktree", "remove", "--force", str(worktree))
     result["run_dir"] = str(run_dir)
     return result

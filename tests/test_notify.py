@@ -191,7 +191,9 @@ def test_compose_repo_skips_auto_detected_e2e(tmp_path: Path) -> None:
     assert not jobs["frontend:test"].needs_services
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    outcome = runner._run_job(jobs["e2e:e2e"], tmp_path, run_dir, runner.Redactor())
+    outcome = runner._run_job(
+        jobs["e2e:e2e"], runner._JobContext(tmp_path, run_dir, runner.Redactor())
+    )
     assert outcome["status"] == "skipped"
     assert "before フック" in outcome["skip_reason"]
     planned = runner._planned_job(jobs["e2e:e2e"], tmp_path)
