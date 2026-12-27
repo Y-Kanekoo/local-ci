@@ -645,3 +645,430 @@ def test_latest_selects_newest_run_and_redacts_secrets(tmp_path: Path, monkeypat
         runs_home=ci_home,
     )
     assert direct["verdict"] == "PASS"
+
+
+def test_log_path_confinement_rejects_outside_traversal_and_symlink_dir(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ci_home = tmp_path / "local-ci"
+    monkeypatch.setenv("LOCAL_CI_HOME", str(ci_home))
+    outside_file = tmp_path / "outside_secret.txt"
+    outside_file.write_text("secret\n", encoding="utf-8")
+
+    # 1. Absolute log_path outside run_dir
+    run_outside = "20261227-130000-aaaaaaa"
+    dir_outside = ci_home / "runs" / "demo-app" / run_outside
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_outside,
+        _passing_payload(
+            dir_outside,
+            jobs=[
+                {
+                    "name": "lint",
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration": 0.1,
+                    "log_path": str(outside_file),
+                }
+            ],
+        ),
+        create_logs=False,
+    )
+    code_out = cli.main(["gate-report", "--repo", "demo-app", "--run", run_outside])
+    report_out = json.loads(capsys.readouterr().out)
+    assert code_out == 1
+    assert report_out["verdict"] == "FAIL"
+    assert report_out["failure_reasons"] == ["corrupt_run_metadata"]
+
+    # 2. Absolute log_path with '..' traversal escaping run_dir
+    run_dotdot = "20261227-130100-aaaaaaa"
+    dir_dotdot = ci_home / "runs" / "demo-app" / run_dotdot
+    traversal_abs = f"{dir_dotdot}/../../../../outside_secret.txt"
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_dotdot,
+        _passing_payload(
+            dir_dotdot,
+            jobs=[
+                {
+                    "name": "lint",
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration": 0.1,
+                    "log_path": traversal_abs,
+                }
+            ],
+        ),
+        create_logs=False,
+    )
+    code_dd = cli.main(["gate-report", "--repo", "demo-app", "--run", run_dotdot])
+    report_dd = json.loads(capsys.readouterr().out)
+    assert code_dd == 1
+    assert report_dd["verdict"] == "FAIL"
+    assert report_dd["failure_reasons"] == ["corrupt_run_metadata"]
+
+    # 3. Symlinked intermediate subdirectory inside run_dir
+    run_sym_sub = "20261227-130200-aaaaaaa"
+    dir_sym_sub = ci_home / "runs" / "demo-app" / run_sym_sub
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "lint.log").write_text("ok\n", encoding="utf-8")
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_sym_sub,
+        _passing_payload(
+            dir_sym_sub,
+            jobs=[
+                {
+                    "name": "lint",
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration": 0.1,
+                    "log_path": str(dir_sym_sub / "sym_sub" / "lint.log"),
+                }
+            ],
+        ),
+        create_logs=False,
+    )
+    os.symlink(outside_dir, dir_sym_sub / "sym_sub")
+    code_sym = cli.main(["gate-report", "--repo", "demo-app", "--run", run_sym_sub])
+    report_sym = json.loads(capsys.readouterr().out)
+    assert code_sym == 1
+    assert report_sym["verdict"] == "FAIL"
+    assert report_sym["failure_reasons"] == ["symlink_rejected"]
+
+    # 4. Valid real subdirectory inside run_dir passes
+    run_real_sub = "20261227-130300-aaaaaaa"
+    dir_real_sub = ci_home / "runs" / "demo-app" / run_real_sub
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_real_sub,
+        _passing_payload(
+            dir_real_sub,
+            jobs=[
+                {
+                    "name": "lint",
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration": 0.1,
+                    "log_path": "sub/lint.log",
+                }
+            ],
+        ),
+    )
+    code_ok = cli.main(["gate-report", "--repo", "demo-app", "--run", run_real_sub])
+    report_ok = json.loads(capsys.readouterr().out)
+    assert code_ok == 0
+    assert report_ok["verdict"] == "PASS"
+
+
+def test_output_rejects_symlinked_and_dangling_parent_dirs(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ci_home = tmp_path / "local-ci"
+    monkeypatch.setenv("LOCAL_CI_HOME", str(ci_home))
+    run_id = "20261227-130400-aaaaaaa"
+    run_dir = ci_home / "runs" / "demo-app" / run_id
+    _write_run(ci_home, "demo-app", run_id, _passing_payload(run_dir))
+
+    # 1. Symlinked parent directory -> rejected with ELOOP, victim dir untouched
+    victim_dir = tmp_path / "victim_dir"
+    victim_dir.mkdir()
+    link_dir = tmp_path / "link_dir"
+    os.symlink(victim_dir, link_dir)
+
+    code_parent = cli.main(
+        ["gate-report", "--repo", "demo-app", "--output", str(link_dir / "gate.json")]
+    )
+    err_parent = capsys.readouterr().err
+    assert code_parent == 1
+    assert "シンボリックリンク" in err_parent
+    assert not (victim_dir / "gate.json").exists()
+
+    # 2. Nested non-existent subdir under symlinked ancestor -> rejected, nothing created
+    code_nested = cli.main(
+        ["gate-report", "--repo", "demo-app", "--output", str(link_dir / "sub" / "gate.json")]
+    )
+    err_nested = capsys.readouterr().err
+    assert code_nested == 1
+    assert "シンボリックリンク" in err_nested
+    assert not (victim_dir / "sub").exists()
+
+    # 3. Dangling symlink parent directory -> rejected with ELOOP, not FileExistsError
+    missing_dir = tmp_path / "nonexistent_dir"
+    dangling_dir = tmp_path / "dangling_dir"
+    os.symlink(missing_dir, dangling_dir)
+
+    code_dangling = cli.main(
+        ["gate-report", "--repo", "demo-app", "--output", str(dangling_dir / "gate.json")]
+    )
+    err_dangling = capsys.readouterr().err
+    assert code_dangling == 1
+    assert "シンボリックリンク" in err_dangling
+    assert not missing_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        (
+            '{"status": "success", "jobs": [{"name": "lint", "status": "success",'
+            ' "exit_code": 0, "duration": 1e308}]}'
+        ),
+        (
+            '{"status": "success", "timestamp_utc": "9999-12-31T23:59:59-05:00",'
+            ' "jobs": [{"name": "lint", "status": "success", "exit_code": 0}]}'
+        ),
+        (
+            '{"status": "success", "jobs": [{"name": "lint", "status": "success",'
+            ' "exit_code": 0, "duration_ms": ' + ("9" * 400) + "}]}"
+        ),
+    ],
+)
+def test_extreme_duration_and_timestamp_overflow_fails_closed(
+    tmp_path: Path, monkeypatch, capsys, raw_content: str
+) -> None:
+    ci_home = tmp_path / "local-ci"
+    monkeypatch.setenv("LOCAL_CI_HOME", str(ci_home))
+    run_id = "20261227-130500-aaaaaaa"
+    run_dir = ci_home / "runs" / "demo-app" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "result.json").write_text(raw_content, encoding="utf-8")
+
+    code = cli.main(["gate-report", "--repo", "demo-app"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err == ""
+    report = json.loads(captured.out)
+    assert report["verdict"] == "FAIL"
+    assert "corrupt_run_metadata" in report["failure_reasons"]
+
+
+def test_permission_denied_enametoolong_and_nul_byte_emit_fail_closed_json(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ci_home = tmp_path / "local-ci"
+    monkeypatch.setenv("LOCAL_CI_HOME", str(ci_home))
+
+    # 1. ENAMETOOLONG on --repo and --run
+    long_name = "a" * 500
+    for argv in (
+        ["gate-report", "--repo", long_name],
+        ["gate-report", "--repo", "demo-app", "--run", long_name],
+    ):
+        (ci_home / "runs" / "demo-app").mkdir(parents=True, exist_ok=True)
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        assert code == 1
+        assert captured.err == ""
+        report = json.loads(captured.out)
+        assert report["verdict"] == "FAIL"
+        assert report["failure_reasons"] == ["run_not_found"]
+
+    # 2. Embedded NUL byte in log_path
+    run_nul = "20261227-130600-aaaaaaa"
+    dir_nul = ci_home / "runs" / "demo-app" / run_nul
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_nul,
+        _passing_payload(
+            dir_nul,
+            jobs=[
+                {
+                    "name": "lint",
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration": 0.1,
+                    "log_path": "lint\x00.log",
+                }
+            ],
+        ),
+        create_logs=False,
+    )
+    code_nul = cli.main(["gate-report", "--repo", "demo-app", "--run", run_nul])
+    cap_nul = capsys.readouterr()
+    assert code_nul == 1
+    assert cap_nul.err == ""
+    assert json.loads(cap_nul.out)["failure_reasons"] == ["corrupt_run_metadata"]
+
+    # 3. chmod 000 on log subdir, run_dir, repo_dir, and runs_root
+    run_perm = "20261227-130700-aaaaaaa"
+    dir_perm = ci_home / "runs" / "demo-app" / run_perm
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_perm,
+        _passing_payload(
+            dir_perm,
+            jobs=[
+                {
+                    "name": "lint",
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration": 0.1,
+                    "log_path": "sub/lint.log",
+                }
+            ],
+        ),
+    )
+    sub_dir = dir_perm / "sub"
+    repo_dir = ci_home / "runs" / "demo-app"
+    runs_root = ci_home / "runs"
+
+    for locked_dir in (sub_dir, dir_perm, repo_dir, runs_root):
+        locked_dir.chmod(0o000)
+        try:
+            code_perm = cli.main(["gate-report", "--repo", "demo-app", "--run", run_perm])
+            cap_perm = capsys.readouterr()
+            assert code_perm == 1
+            assert cap_perm.err == ""
+            report_perm = json.loads(cap_perm.out)
+            assert report_perm["verdict"] == "FAIL"
+            assert "corrupt_run_metadata" in report_perm["failure_reasons"]
+        finally:
+            locked_dir.chmod(0o755)
+
+
+def test_skipped_check_with_nonzero_exit_code_fails_closed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ci_home = tmp_path / "local-ci"
+    monkeypatch.setenv("LOCAL_CI_HOME", str(ci_home))
+    run_id = "20261227-130800-aaaaaaa"
+    run_dir = ci_home / "runs" / "demo-app" / run_id
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_id,
+        _passing_payload(
+            run_dir,
+            jobs=[
+                {
+                    "name": "lint",
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration": 0.1,
+                    "log_path": str(run_dir / "lint.log"),
+                },
+                {
+                    "name": "e2e",
+                    "status": "skipped",
+                    "exit_code": 1,
+                    "duration": 0.0,
+                    "log_path": str(run_dir / "e2e.log"),
+                },
+            ],
+        ),
+    )
+    code = cli.main(["gate-report", "--repo", "demo-app"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert report["verdict"] == "FAIL"
+    assert report["failure_reasons"] == ["corrupt_run_metadata"]
+
+
+def test_hex_sha_validation_and_whitespace_head_sha_fallback(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ci_home = tmp_path / "local-ci"
+    monkeypatch.setenv("LOCAL_CI_HOME", str(ci_home))
+
+    # 1. Non-hex sha in metadata and --expected-sha fails closed
+    run_bad = "20261227-130900-aaaaaaa"
+    dir_bad = ci_home / "runs" / "demo-app" / run_bad
+    _write_run(ci_home, "demo-app", run_bad, _passing_payload(dir_bad, sha="not-hex"))
+    code_bad = cli.main(
+        ["gate-report", "--repo", "demo-app", "--run", run_bad, "--expected-sha", "not-hex"]
+    )
+    report_bad = json.loads(capsys.readouterr().out)
+    assert code_bad == 1
+    assert report_bad["verdict"] == "FAIL"
+    assert report_bad["failure_reasons"] == ["corrupt_run_metadata", "sha_mismatch"]
+
+    # 2. Too-short (6 hex) and too-long (41 hex) sha fail closed
+    for idx, bad_sha in enumerate(("abcdef", "a" * 41)):
+        rid = f"20261227-13100{idx}-aaaaaaa"
+        rdir = ci_home / "runs" / "demo-app" / rid
+        _write_run(ci_home, "demo-app", rid, _passing_payload(rdir, sha=bad_sha))
+        code_len = cli.main(["gate-report", "--repo", "demo-app", "--run", rid])
+        rep_len = json.loads(capsys.readouterr().out)
+        assert code_len == 1
+        assert rep_len["failure_reasons"] == ["corrupt_run_metadata"]
+
+    # 3. Whitespace head_sha falls through to valid sha and normalizes lowercase
+    run_ws = "20261227-131100-aaaaaaa"
+    dir_ws = ci_home / "runs" / "demo-app" / run_ws
+    _write_run(
+        ci_home,
+        "demo-app",
+        run_ws,
+        _passing_payload(dir_ws, head_sha="   ", sha=SHA_A.upper()),
+    )
+    code_ws = cli.main(
+        ["gate-report", "--repo", "demo-app", "--run", run_ws, "--expected-sha", SHA_A]
+    )
+    report_ws = json.loads(capsys.readouterr().out)
+    assert code_ws == 0
+    assert report_ws["verdict"] == "PASS"
+    assert report_ws["head_sha"] == SHA_A
+
+
+def test_latest_selects_newer_run_on_same_second_collision(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ci_home = tmp_path / "local-ci"
+    monkeypatch.setenv("LOCAL_CI_HOME", str(ci_home))
+
+    older_id = "20261227-120000-aaaaaaa"
+    newer_id = "20261227-120000-500000-aaaaaaa"
+    _write_run(
+        ci_home,
+        "demo-app",
+        older_id,
+        _passing_payload(ci_home / "runs" / "demo-app" / older_id, status="failure"),
+    )
+    _write_run(
+        ci_home,
+        "demo-app",
+        newer_id,
+        _passing_payload(ci_home / "runs" / "demo-app" / newer_id, status="success"),
+    )
+
+    code = cli.main(["gate-report", "--repo", "demo-app"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert report["verdict"] == "PASS"
+    assert report["run_id"] == newer_id
+
+    # Microsecond 000000 collision also ranks newer than non-microsecond same-second run
+    zero_micro = "20261227-120001-000000-aaaaaaa"
+    base_next = "20261227-120001-fffffff"
+    _write_run(
+        ci_home,
+        "demo-app",
+        base_next,
+        _passing_payload(ci_home / "runs" / "demo-app" / base_next, status="failure"),
+    )
+    _write_run(
+        ci_home,
+        "demo-app",
+        zero_micro,
+        _passing_payload(ci_home / "runs" / "demo-app" / zero_micro, status="success"),
+    )
+    code_zero = cli.main(["gate-report", "--repo", "demo-app"])
+    report_zero = json.loads(capsys.readouterr().out)
+    assert code_zero == 0
+    assert report_zero["run_id"] == zero_micro
+
+
+def test_readme_documents_require_clean_caveat() -> None:
+    readme = Path(__file__).resolve().parent.parent / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    assert "dirty_worktree_unknown" in text
+    assert "--require-clean" in text

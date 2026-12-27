@@ -178,26 +178,27 @@ local-ci compare . --base <修正前のSHA> --stage static,unit --output compare
 # 最新ランを検証して標準出力へ厳密 JSON を出力（--repo 省略時はカレントリポジトリから推定）
 local-ci gate-report --repo my-app
 
-# HEAD SHA・クリーンな作業ツリー・必須チェックを検証し、アトミックにファイルへ書き出す
+# HEAD SHA・必須チェックを検証し、アトミックにファイルへ書き出す
 local-ci gate-report \
   --repo my-app \
   --run latest \
   --expected-sha "$(git rev-parse HEAD)" \
-  --require-clean \
   --require-check lint \
   --require-check test \
   --output .gate-evidence.json \
   --pretty
 ```
 
+> `--require-clean` を併用する場合は、`result.json` に `"dirty": false` が記録されている必要があります（現在の `local-ci run` は `dirty` フィールドを書き出さないため、`dirty` 未記録の実行に対して `--require-clean` を指定すると fail-closed で `dirty_worktree_unknown` を返します）。
+
 主なオプション:
 
 - `--repo <name>`: 対象リポジトリ名またはパス（省略時はカレントディレクトリのリポジトリ名を使用）
 - `--run <run_id|latest>`: 対象の実行 ID（既定: `latest`）
-- `--expected-sha <sha>`: 記録されたコミット SHA との一致を要求（不一致なら `sha_mismatch`）
+- `--expected-sha <sha>`: 記録されたコミット SHA との一致を要求（7〜40 桁の 16 進 SHA を大文字小文字無視で照合。不正形式または不一致なら `sha_mismatch`）
 - `--require-clean`: 記録された `dirty` が `false` であることを要求（`true` なら `dirty_worktree`、未記録なら `dirty_worktree_unknown`）
 - `--require-check <name>`: 必須チェック名（複数指定可。未存在またはスキップなら `missing_required_check:<name>`、失敗なら `check_failed:<name>`）
-- `--output <path>`: 一時ファイル経由のアトミック書き出し先（`O_NOFOLLOW` で生・壊れシンボリックリンクを拒否。省略時は標準出力）
+- `--output <path>`: `dir_fd` 固定・一時ファイル経由のアトミック書き出し先（親ディレクトリおよび出力先の生・壊れシンボリックリンクを `O_NOFOLLOW` で拒否。省略時は標準出力）
 - `--pretty`: 整形 JSON（インデント 2）で出力
 
 出力 JSON スキーマ（`schema_version: 1`、RFC 8259 厳密有限 JSON、キー昇順で決定的）:
