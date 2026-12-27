@@ -22,6 +22,7 @@ local-ci run ~/Projects/my-app --pr 42 --report comment
 local-ci plan ~/Projects/my-app --ref main
 local-ci plan ~/Projects/my-app --json
 local-ci logs my-app
+local-ci gate-report --repo my-app --expected-sha "$(git rev-parse HEAD)" --require-check lint --require-check test
 ```
 
 設定の優先順位は、対象コミットの `.local-ci.yml`、`$LOCAL_CI_HOME/repos/<repo名>.yml`、自動検出です。外部設定は対象リポジトリへコミットせずに使えます。`config_source` を `result.json`、`summary.md`、`plan` に記録します。`--only` / `--skip` は `kind` のカンマ区切り、`--stage` はステージ（下記）のカンマ区切りで、併用すると両方の条件に合うジョブだけを実行します。`--keep-worktree` で作成した worktree を残せます。`LOCAL_CI_HOME` で保存先（既定 `~/.local-ci`）を変更できます。
@@ -168,6 +169,73 @@ local-ci compare . --base <修正前のSHA> --stage static,unit --output compare
 ## 結果と GitHub 報告
 
 ログ、`result.json`、`summary.md` は `~/.local-ci/runs/<repo>/<日時>-<sha7>/` に保存します。`local-ci logs <repo>` は最新の summary を表示します。`--report status` は `local-ci/<ジョブ名>` と `local-ci/overall` の commit status を `gh api` で送信します。`--report comment` は PR にサマリと失敗ログ末尾 40 行をコメントし、同じマーカーのコメントがあれば編集します。既定は `--report none` です。`--dry-run-report` は送信内容を表示します。gh の失敗はジョブ結果を変えません。
+
+## 機械ゲート証跡（gate-report）
+
+`local-ci gate-report` は、保存済みの実行記録（`$LOCAL_CI_HOME/runs/<repo>/<run_id>/result.json`）を読み取り専用で検査し、AI トークンを一切消費しない（0 トークン）決定的な構造化 JSON 証跡を出力します。`agent-hub` の Dark Factory `mechanical_gate` のような自動オーケストレーターが、端末出力をパースせずに合否を機械判定するために使います。
+
+```sh
+# 最新ランを検証して標準出力へ厳密 JSON を出力（--repo 省略時はカレントリポジトリから推定）
+local-ci gate-report --repo my-app
+
+# HEAD SHA・クリーンな作業ツリー・必須チェックを検証し、アトミックにファイルへ書き出す
+local-ci gate-report \
+  --repo my-app \
+  --run latest \
+  --expected-sha "$(git rev-parse HEAD)" \
+  --require-clean \
+  --require-check lint \
+  --require-check test \
+  --output .gate-evidence.json \
+  --pretty
+```
+
+主なオプション:
+
+- `--repo <name>`: 対象リポジトリ名またはパス（省略時はカレントディレクトリのリポジトリ名を使用）
+- `--run <run_id|latest>`: 対象の実行 ID（既定: `latest`）
+- `--expected-sha <sha>`: 記録されたコミット SHA との一致を要求（不一致なら `sha_mismatch`）
+- `--require-clean`: 記録された `dirty` が `false` であることを要求（`true` なら `dirty_worktree`、未記録なら `dirty_worktree_unknown`）
+- `--require-check <name>`: 必須チェック名（複数指定可。未存在またはスキップなら `missing_required_check:<name>`、失敗なら `check_failed:<name>`）
+- `--output <path>`: 一時ファイル経由のアトミック書き出し先（`O_NOFOLLOW` で生・壊れシンボリックリンクを拒否。省略時は標準出力）
+- `--pretty`: 整形 JSON（インデント 2）で出力
+
+出力 JSON スキーマ（`schema_version: 1`、RFC 8259 厳密有限 JSON、キー昇順で決定的）:
+
+```json
+{
+  "branch": "main",
+  "checks": [
+    {
+      "duration_ms": 1230,
+      "exit_code": 0,
+      "log_path": "/path/to/.local-ci/runs/my-app/20261227-120000-abc1234/lint.log",
+      "name": "lint",
+      "status": "passed"
+    }
+  ],
+  "dirty": false,
+  "failure_reasons": [],
+  "head_sha": "abc1234567890abcdef1234567890abcdef12345",
+  "repo": "my-app",
+  "run_id": "20261227-120000-abc1234",
+  "schema_version": 1,
+  "summary": {
+    "failed": 0,
+    "passed": 1,
+    "skipped": 0,
+    "total": 1
+  },
+  "timestamp_utc": "2026-12-27T03:00:00Z",
+  "verdict": "PASS"
+}
+```
+
+fail-closed 契約:
+
+- 終了コード `0` は `verdict == "PASS"` のときのみ（メタデータが妥当、1 件以上のチェックが合格かつ失敗 0 件、`--expected-sha` 一致、`--require-clean` 充足、すべての `--require-check` が合格）。
+- `verdict == "FAIL"` のときは終了コード `1` を返しつつ、オーケストレーターが `failure_reasons` をそのまま表示できるよう有効な JSON を出力します（主な理由: `sha_mismatch`、`dirty_worktree`、`dirty_worktree_unknown`、`check_failed:<name>`、`missing_required_check:<name>`、`no_checks_recorded`、`no_checks_passed`、`corrupt_run_metadata`、`missing_log:<name>`、`symlink_rejected`、`run_not_found`）。
+- 読み取り対象のメタデータ・ログおよび `--output` のシンボリックリンクは `O_NOFOLLOW` で拒否し、未処理トレースバックを出さずに fail-closed で終了します。
 
 ## 集計の出力（ファイル / Discord）
 

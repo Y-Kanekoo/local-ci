@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 from local_ci import compare as compare_module
+from local_ci import gate_report as gate_report_module
 from local_ci import notify
 from local_ci.config import STAGES, parse_stages
 from local_ci.runner import git, home, plan, run
@@ -301,6 +302,45 @@ def _run_options(run_parser: argparse.ArgumentParser) -> None:
     _output_options(run_parser)
 
 
+def _gate_report_options(gate_parser: argparse.ArgumentParser) -> None:
+    gate_parser.add_argument(
+        "--repo",
+        help="対象リポジトリ名またはパス（省略時はカレントリポジトリから推定）",
+    )
+    gate_parser.add_argument(
+        "--run",
+        dest="run_id",
+        default="latest",
+        help="対象 run ID（既定: latest）",
+    )
+    gate_parser.add_argument(
+        "--expected-sha",
+        help="期待する HEAD コミット SHA（不一致なら fail-closed で FAIL）",
+    )
+    gate_parser.add_argument(
+        "--require-clean",
+        action="store_true",
+        help="dirty な作業ツリーでの実行を fail-closed で FAIL とする",
+    )
+    gate_parser.add_argument(
+        "--require-check",
+        dest="require_checks",
+        action="append",
+        default=[],
+        help="必須チェック名（複数指定可。未存在または未合格なら FAIL）",
+    )
+    gate_parser.add_argument(
+        "--output",
+        type=Path,
+        help="JSON のアトミック出力先（シンボリックリンクは拒否。省略時は標準出力）",
+    )
+    gate_parser.add_argument(
+        "--pretty",
+        action="store_true",
+        help="整形 JSON で出力",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="local-ci", description="Mac 上で CI を実行します")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -331,6 +371,12 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("--quiet", action="store_true", help="進捗表示を抑制")
     logs = commands.add_parser("logs", help="最新の結果を表示")
     logs.add_argument("repo")
+    _gate_report_options(
+        commands.add_parser(
+            "gate-report",
+            help="機械ゲート向けの決定的・0 トークン JSON 証跡を出力",
+        )
+    )
     all_parser = commands.add_parser("run-all", help="複数リポジトリを実行")
     all_parser.add_argument("--root")
     all_parser.add_argument("--include", action="append")
@@ -440,6 +486,23 @@ def _logs_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gate_report_command(args: argparse.Namespace) -> int:
+    options = gate_report_module.GateReportOptions(
+        repo=args.repo,
+        run_id=args.run_id,
+        expected_sha=args.expected_sha,
+        require_clean=args.require_clean,
+        require_checks=tuple(args.require_checks),
+    )
+    report = gate_report_module.build_gate_report(options)
+    payload = gate_report_module.serialize_gate_report(report, pretty=args.pretty)
+    if args.output is not None:
+        gate_report_module.write_gate_report_atomic(args.output, payload)
+    else:
+        sys.stdout.write(payload)
+    return 0 if report["verdict"] == "PASS" else 1
+
+
 def _cron_command(_args: argparse.Namespace) -> int:
     executable = shutil.which("local-ci") or str(Path(sys.argv[0]).resolve())
     path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -456,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
             "plan": _plan_command,
             "compare": _compare_command,
             "logs": _logs_command,
+            "gate-report": _gate_report_command,
             "run-all": _run_all,
             "watch": _watch,
             "launchd": _launchd,
