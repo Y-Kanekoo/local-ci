@@ -197,7 +197,9 @@ local-ci run-all --root ~/Projects --include 'app-*' --exclude 'app-old' --jobs 
 local-ci watch --once --root ~/Projects --branches main --report status
 ```
 
-`run-all` は root 直下の `.git` **ディレクトリ**を持つメインチェックアウトを対象とし、`.git` ファイルの worktree は除外します。`watch` は `gh pr list` の PR head SHA と指定ブランチの新コミットを `~/.local-ci/state.json` で記録します。未実行の組だけ実行します。継続監視時の間隔は `--interval` 秒（既定 900）。グローバル設定 `~/.local-ci/config.yml` の例:
+`run-all` は root 直下の `.git` **ディレクトリ**を持つメインチェックアウトを対象とし、`.git` ファイルの worktree は除外します。`watch` は `gh pr list` の PR head SHA と指定ブランチの新コミットを `~/.local-ci/state.json`（権限 0600）で記録します。未実行の組だけ実行します。実行対象のジョブがないコミットも記録し、報告は 1 回だけです（外部設定を後から足した場合は、`run` で手動実行するか新しいコミットを待ってください）。取得の失敗や設定の誤りでは記録せず、次の周期で再試行します。
+
+`state.json` が壊れていれば `state.json.corrupt-<日時>` に退避し、読める項目だけを引き継いで続行します。失われた PR とブランチは 1 回ずつ再実行し、commit status も再送します。同じ `LOCAL_CI_HOME` で複数の `watch` を同時に動かすと、後から書いた側の記録が残り、失われた項目は再実行されます。継続監視時の間隔は `--interval` 秒（既定 900）。グローバル設定 `~/.local-ci/config.yml` の例:
 
 ```yaml
 root: ~/Projects

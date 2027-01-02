@@ -1,6 +1,7 @@
-"""git / gh の起動、ref の検証、シグナルの保留。"""
+"""git / gh の起動、ref の検証、シグナルの保留、原子的な書き込み。"""
 
 import os
+import secrets
 import signal
 import subprocess
 import threading
@@ -195,3 +196,27 @@ def run_shielded(action: Callable[[], None]) -> None:
             raise interrupt from error
     if interrupt is not None:
         raise interrupt
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o666) -> None:
+    """同じディレクトリの一時ファイルに書いてから置き換える。失敗しても元の内容は変わらない。
+
+    mode には umask が適用される。path がシンボリックリンクなら、リンク自体を置き換える。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    with defer_signals():
+        # 同名のファイルが既にあれば他者の物なので、自分が作った場合だけ消す。
+        created = False
+        try:
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+            created = True
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                file.write(text)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temp, path)
+        except BaseException:
+            if created:
+                temp.unlink(missing_ok=True)
+            raise

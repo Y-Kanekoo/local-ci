@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, TextIO
 from local_ci.config import STAGE_ORDER, STAGES, Config, Job, command_args, load_config
 from local_ci.notify import FAILED, stage_summary
 from local_ci.process import (
+    atomic_write_text,
     clean_git_env,
     defer_signals,
     fetch_commit,
@@ -34,6 +35,11 @@ from local_ci.security import RESULT_KEYS, Redactor
 
 if TYPE_CHECKING:
     from local_ci.report import Reporter
+
+
+class NoJobsError(ValueError):
+    """選択条件に合うジョブがない。同じコミットで再試行しても結果は変わらない。"""
+
 
 _COMPLETED = frozenset({"success", "failure"})
 _TERM_GRACE_SECONDS = 1.0
@@ -620,7 +626,7 @@ def _select_jobs(config: Config, options: _RunOptions) -> list[Job]:
         )
     ]
     if not jobs:
-        raise ValueError("実行対象のジョブが見つかりません")
+        raise NoJobsError("実行対象のジョブが見つかりません")
     return jobs
 
 
@@ -783,10 +789,10 @@ def run(
     def finalize() -> None:
         try:
             data = redactor.redact_data(result, preserve_keys=RESULT_KEYS)
-            (run_dir / "result.json").write_text(
-                json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            atomic_write_text(
+                run_dir / "result.json", json.dumps(data, ensure_ascii=False, indent=2) + "\n"
             )
-            (run_dir / "summary.md").write_text(_summary(result, redactor), encoding="utf-8")
+            atomic_write_text(run_dir / "summary.md", _summary(result, redactor))
         finally:
             if not options.keep_worktree:
                 _remove_worktree(repo, worktree, redactor)

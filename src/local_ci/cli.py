@@ -14,7 +14,9 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -24,13 +26,15 @@ from local_ci.config import STAGES, parse_stages
 from local_ci.process import (
     TERMINATION_SIGNALS,
     SignalHandler,
+    atomic_write_text,
+    defer_signals,
     fetch_commit,
     gh,
     restore_signals,
     run_shielded,
     validate_fetch_ref,
 )
-from local_ci.runner import home, plan, run
+from local_ci.runner import NoJobsError, home, plan, run
 from local_ci.security import Redactor
 
 
@@ -189,6 +193,79 @@ def _run_all(args: argparse.Namespace) -> int:
     return 0 if summary["status"] == "success" else 1
 
 
+def _write_state(path: Path, state: dict[str, str]) -> None:
+    atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+def _load_state(path: Path) -> dict[str, str]:
+    """watch の記録を読む。壊れていれば退避し、使える項目だけで続行する。
+
+    読み取りや退避に失敗したら OSError にし、元のファイルは変えない。
+    """
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        data = None
+    entries = data if isinstance(data, dict) else {}
+    state = {
+        key: value
+        for key, value in entries.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+    if isinstance(data, dict) and len(state) == len(data):
+        return state
+    stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+    backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+    with defer_signals():
+        created = False
+        try:
+            fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            created = True
+            with os.fdopen(fd, "wb") as file:
+                file.write(raw)
+                file.flush()
+                os.fsync(file.fileno())
+        except BaseException:
+            if created:
+                backup.unlink(missing_ok=True)
+            raise
+        # 複製が残ってから置き換えるので、state.json がない瞬間はできない。
+        _write_state(path, state)
+    message = (
+        f"警告: {path} が壊れていたため {backup.name} に退避し、{len(state)} 件を引き継ぎました。"
+        "記録を失った PR とブランチは、もう一度実行します"
+    )
+    print(Redactor().redact(message), file=sys.stderr)
+    return state
+
+
+def _watch_target(
+    repo: Path,
+    key: str,
+    sha: str,
+    label: str,
+    state: dict[str, str],
+    state_path: Path,
+    **run_args: Any,
+) -> dict[str, object]:
+    """1 つの PR またはブランチを実行し、再試行しても変わらない結果だけを記録する。"""
+    try:
+        result = run(repo, **run_args)
+        print(Redactor().redact(f"{repo.name} {label}: {result['status']}"))
+    except Exception as error:
+        print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
+        result = _error_result(repo.name, error)
+        if not isinstance(error, NoJobsError):
+            return result
+    state[key] = sha
+    _write_state(state_path, state)
+    return result
+
+
 def _watch_repo(
     repo: Path,
     branches: list[str],
@@ -206,22 +283,12 @@ def _watch_repo(
         )
         prs = []
     for pr in prs:
-        key = f"{repo}:pr:{pr['number']}"
-        sha = pr["headRefOid"]
+        key, sha = f"{repo}:pr:{pr['number']}", pr["headRefOid"]
         if state.get(key) == sha:
             continue
-        try:
-            result = run(repo, pr=pr["number"], report=report)
-            state[key] = sha
-            results.append(result)
-            print(Redactor().redact(f"{repo.name} PR #{pr['number']}: {result['status']}"))
-        except Exception as error:
-            print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
-            results.append(_error_result(repo.name, error))
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        label = f"PR #{pr['number']}"
+        target = {"pr": pr["number"], "report": report}
+        results.append(_watch_target(repo, key, sha, label, state, state_path, **target))
     for branch in branches:
         try:
             sha = fetch_commit(repo, branch)
@@ -232,19 +299,10 @@ def _watch_repo(
             )
             continue
         key = f"{repo}:branch:{branch}"
-        if state.get(key) != sha:
-            try:
-                result = run(repo, ref=sha, report=report)
-                state[key] = sha
-                results.append(result)
-                print(Redactor().redact(f"{repo.name} {branch}: {result['status']}"))
-            except Exception as error:
-                print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
-                results.append(_error_result(repo.name, error))
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(
-                json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
+        if state.get(key) == sha:
+            continue
+        target = {"ref": sha, "report": report}
+        results.append(_watch_target(repo, key, sha, branch, state, state_path, **target))
     return results
 
 
@@ -263,7 +321,7 @@ def _watch(args: argparse.Namespace) -> int:
     else:
         repos = scan_repos(root, _patterns(config.get("include")), _patterns(config.get("exclude")))
     state_path = home() / "state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    state = _load_state(state_path)
     report = args.report or str(config.get("report", "none"))
     while True:
         cycle: list[dict[str, object]] = []
