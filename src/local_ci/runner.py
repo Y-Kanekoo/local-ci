@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, TextIO
 
 from local_ci.config import STAGE_ORDER, STAGES, Config, Job, command_args, load_config
 from local_ci.notify import FAILED, stage_summary
+from local_ci.process import fetch_commit, git, local_commit, validate_ref
 from local_ci.security import RESULT_KEYS, Redactor
 
 if TYPE_CHECKING:
@@ -52,17 +53,11 @@ class _RunOptions:
     stages: set[str] | None = None
     fail_fast: bool | None = None
     config_path: Path | None = None
+    ref_label: str | None = None
 
 
 def home() -> Path:
     return Path(os.environ.get("LOCAL_CI_HOME", Path.home() / ".local-ci")).expanduser().resolve()
-
-
-def git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
-    )
-    return result.stdout.strip()
 
 
 def repo_name(repo: Path) -> str:
@@ -71,6 +66,8 @@ def repo_name(repo: Path) -> str:
 
 def resolve_sha(repo: Path, ref: str | None = None, pr: int | None = None) -> tuple[str, str]:
     if pr is not None:
+        if pr <= 0:
+            raise ValueError("--pr は正の整数で指定してください")
         info = subprocess.run(
             ["gh", "pr", "view", str(pr), "--json", "headRefOid"],
             cwd=repo,
@@ -78,20 +75,16 @@ def resolve_sha(repo: Path, ref: str | None = None, pr: int | None = None) -> tu
             text=True,
             check=True,
         )
-        sha = json.loads(info.stdout)["headRefOid"]
+        sha = validate_ref(json.loads(info.stdout)["headRefOid"])
         try:
-            return git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}"), f"PR #{pr}"
+            return local_commit(repo, sha), f"PR #{pr}"
         except subprocess.CalledProcessError:
-            git(repo, "fetch", "origin", f"refs/pull/{pr}/head")
-            return git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}"), f"PR #{pr}"
-    label = ref or "HEAD"
-    if label.startswith("-"):
-        raise ValueError("不正な ref です")
+            return fetch_commit(repo, f"refs/pull/{pr}/head"), f"PR #{pr}"
+    label = validate_ref(ref or "HEAD")
     try:
-        return git(repo, "rev-parse", "--verify", f"{label}^{{commit}}"), label
+        return local_commit(repo, label), label
     except subprocess.CalledProcessError:
-        git(repo, "fetch", "origin", label)
-        return git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}"), label
+        return fetch_commit(repo, label), label
 
 
 def _tool_available(args: list[str], cwd: Path, env: dict[str, str]) -> bool:
@@ -437,7 +430,7 @@ def plan(repo: Path, ref: str | None = None) -> dict[str, object]:
         worktree = Path(temp) / "source"
         created = False
         try:
-            git(repo, "worktree", "add", "--detach", str(worktree), sha)
+            git(repo, "worktree", "add", "--detach", "--", str(worktree), sha)
             created = True
             config = load_config(worktree, root / "repos" / f"{repo_name(repo)}.yml")
             jobs = list(config.jobs)
@@ -457,7 +450,7 @@ def plan(repo: Path, ref: str | None = None) -> dict[str, object]:
             return masked
         finally:
             if created:
-                git(repo, "worktree", "remove", "--force", str(worktree))
+                git(repo, "worktree", "remove", "--force", "--", str(worktree))
 
 
 def _select_jobs(config: Config, options: _RunOptions) -> list[Job]:
@@ -605,6 +598,8 @@ def run(
     stages を指定すると、その段階（static・unit・api・e2e）のジョブと setup だけを実行する。
     fail_fast（None なら設定の fail_fast）が真なら、許可されていない失敗が出た段階より
     後の段階のジョブを理由付きでスキップする。同じ段階の残りのジョブは実行する。
+
+    ref_label を指定すると、結果の ref に解決前の名前を表示する（compare が SHA で実行するため）。
     """
     # 実行オプションは従来どおり位置引数でもキーワード引数でも受け取る。
     options = _RunOptions(*args, **kwargs)
@@ -613,6 +608,7 @@ def run(
     repo = repo.expanduser().resolve()
     repo = Path(git(repo, "rev-parse", "--show-toplevel"))
     sha, label = resolve_sha(repo, ref, pr)
+    label = options.ref_label or label
     root, run_dir, worktree = _run_paths(repo, sha)
     redactor = Redactor()
     result: dict[str, object] = {
@@ -628,7 +624,7 @@ def run(
     created = False
     reporter = None
     try:
-        git(repo, "worktree", "add", "--detach", str(worktree), sha)
+        git(repo, "worktree", "add", "--detach", "--", str(worktree), sha)
         created = True
         config = load_config(
             worktree, root / "repos" / f"{repo_name(repo)}.yml", options.config_path
@@ -676,6 +672,6 @@ def run(
         )
         (run_dir / "summary.md").write_text(_summary(result, redactor), encoding="utf-8")
         if created and not options.keep_worktree:
-            git(repo, "worktree", "remove", "--force", str(worktree))
+            git(repo, "worktree", "remove", "--force", "--", str(worktree))
     result["run_dir"] = str(run_dir)
     return result

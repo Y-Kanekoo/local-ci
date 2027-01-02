@@ -4,7 +4,7 @@ GitHub Actions の実行枠に依存せず、macOS 上の専用 git worktree で
 
 ## インストール
 
-Python 3.11 以上、`uv`、`git` が必要です。GitHub 報告と PR 監視には `gh` が必要です。
+Python 3.11 以上、`uv`、`git` 2.30 以上（`git rev-parse --end-of-options` を使うため）が必要です。GitHub 報告と PR 監視には `gh` が必要です。
 
 ```sh
 uv tool install git+https://github.com/Y-Kanekoo/local-ci
@@ -162,6 +162,7 @@ local-ci compare . --base <修正前のSHA> --stage static,unit --output compare
 ```
 
 - 設定は1つに固定して両方に当てます。優先順は `--config` → head の `.local-ci.yml` → `LOCAL_CI_HOME/repos/<name>.yml`。どれも無いときだけ各コミットの自動検出になり、設定の出所が違えば警告します。
+- 最初に base と head の両方をコミットの SHA に確定します（ローカルになければ取得します）。どちらかが不正なら、ジョブを 1 つも実行せずに終了コード 1 です。
 - fail_fast は常に無効にして全段階を実行します（前段の失敗で後段の回帰が隠れないように）。
 - ジョブ名で突き合わせ、ジョブ・段階ごとに「回帰」「head だけにあるジョブの失敗」「もともと失敗」「修正」を表示します。回帰（head だけのジョブの失敗を含む）があると終了コード 1 です。
 
@@ -224,4 +225,4 @@ JSON（`result.json`、`plan --json`、集計と `compare` の JSON）は値ご�
 
 ジョブには `GH_TOKEN` と `GITHUB_TOKEN` を既定で渡しません。必要な場合だけジョブの `pass_env` に明示します。親プロセスの Python 仮想環境・Conda・uv 環境変数と npm の `npm_config_*` / `npm_lifecycle_*` / `npm_package_*` を子プロセスから除外し、親の `VIRTUAL_ENV/bin` も PATH から外します。
 
-ジョブはローカルの権限で動くため、信頼できるリポジトリと設定だけ実行してください。コマンドはシェル経由で起動せず、基本的な破壊的コマンドを拒否しますが、任意のプログラム内部の副作用までは制限しません。外部サービス、ブラウザ、言語ツールは自動インストールしません。対象の ref がローカルになければ `git fetch origin` を試みるため、その場合だけネットワークが必要です。
+ジョブはローカルの権限で動くため、信頼できるリポジトリと設定だけ実行してください。コマンドはシェル経由で起動せず、基本的な破壊的コマンドを拒否しますが、任意のプログラム内部の副作用までは制限しません。外部サービス、ブラウザ、言語ツールは自動インストールしません。対象の ref がローカルになければ `git fetch origin` を試みるため、その場合だけネットワークが必要です。取得する ref と `watch` の `branches` には、`-` で始まる値と `main:refs/heads/x` のような refspec を指定できません（git のオプションとして動いたり、手元のブランチを書き換えたりするのを防ぐため）。

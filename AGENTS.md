@@ -4,6 +4,7 @@
 - 変更後は `uv run ruff check .`、`uv run ruff format --check .`、`uv run pytest -q` を実行する。
 - ユーザーの作業ツリーに対して stash / checkout / reset / clean を実行しない。実行には必ず自分で作成した専用 worktree を使い、それだけを削除する。
 - ログ、結果、集計、`compare` の出力、画面表示、GitHub 報告の内容は保存・表示・送信前にマスクする。JSON は `Redactor.redact_data()` で値ごとにマスクしてから文字列にし、マスクしないキーはプログラムが決めた値だけが入るもの（`RESULT_KEYS`）に限る。`GH_TOKEN` と `GITHUB_TOKEN` は明示許可なしでジョブに渡さない。
+- 外部から受け取った ref は `process.validate_ref()`（fetch する場合は `validate_fetch_ref()`）で検証し、git には `--` または `--end-of-options` の後ろで渡す。両方を必ず行う。
 - テストはネットワークを使わず、一時ディレクトリで git リポジトリを作る。
 - `plan` と `run` は指定 ref の専用 worktree で設定を読み、リポジトリの `.local-ci.yml`、`$LOCAL_CI_HOME/repos/<repo名>.yml`、自動検出の順に選ぶ。
 - ジョブは stage（setup → static → unit → api → e2e）順、同じ stage 内は kind（setup → lint → typecheck → test → build → api → e2e）順に安定ソートする。stage 省略時は kind から決め、従来の順序を変えない。`order: config` のときのみ設定順を維持する。

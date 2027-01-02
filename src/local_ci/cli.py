@@ -16,7 +16,8 @@ import yaml
 from local_ci import compare as compare_module
 from local_ci import notify
 from local_ci.config import STAGES, parse_stages
-from local_ci.runner import git, home, plan, run
+from local_ci.process import fetch_commit, validate_fetch_ref
+from local_ci.runner import home, plan, run
 from local_ci.security import Redactor
 
 
@@ -167,8 +168,7 @@ def _watch_repo(
         )
     for branch in branches:
         try:
-            git(repo, "fetch", "origin", branch)
-            sha = git(repo, "rev-parse", "FETCH_HEAD^{commit}")
+            sha = fetch_commit(repo, branch)
         except (OSError, subprocess.CalledProcessError) as error:
             print(
                 Redactor().redact(f"警告: {repo.name} の {branch} を取得できません: {error}"),
@@ -196,6 +196,10 @@ def _watch(args: argparse.Namespace) -> int:
     import time
 
     config = _global_config()
+    # 設定の誤りなので、どのリポジトリや PR にも触れる前に失敗させる。
+    branches = [
+        validate_fetch_ref(branch) for branch in args.branches or _patterns(config.get("branches"))
+    ]
     root = Path(args.root or config.get("root") or "~/Projects").expanduser()
     configured = config.get("watch_repos")
     if configured:
@@ -204,7 +208,6 @@ def _watch(args: argparse.Namespace) -> int:
         repos = scan_repos(root, _patterns(config.get("include")), _patterns(config.get("exclude")))
     state_path = home() / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    branches = args.branches or _patterns(config.get("branches"))
     report = args.report or str(config.get("report", "none"))
     while True:
         cycle: list[dict[str, object]] = []

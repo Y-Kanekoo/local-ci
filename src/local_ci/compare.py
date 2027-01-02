@@ -21,7 +21,8 @@ from typing import Any
 
 from local_ci.config import STAGE_ORDER
 from local_ci.notify import FAILED
-from local_ci.runner import git, home, repo_name, run
+from local_ci.process import git
+from local_ci.runner import home, repo_name, resolve_sha, run
 from local_ci.security import RESULT_KEYS, Redactor
 
 RunFunc = Callable[..., dict[str, Any]]
@@ -178,9 +179,9 @@ def render_markdown(comparison: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _head_config(repo: Path, head: str, directory: Path) -> Path | None:
+def _head_config(repo: Path, head_sha: str, directory: Path) -> Path | None:
     try:
-        content = git(repo, "show", f"{head}:.local-ci.yml")
+        content = git(repo, "show", "--end-of-options", f"{head_sha}:.local-ci.yml")
     except subprocess.CalledProcessError:
         return None
     path = directory / ".local-ci.yml"
@@ -207,27 +208,30 @@ def compare(
     options = options or CompareOptions()
     config_path = options.config_path
     repo = Path(git(repo.expanduser().resolve(), "rev-parse", "--show-toplevel"))
+    chosen: Path | None = None
+    label = "自動検出（各コミット）"
+    if config_path is not None:
+        chosen = config_path.expanduser().resolve()
+        if not chosen.is_file():
+            raise ValueError(f"設定ファイルが見つかりません: {config_path}")
+        label = str(config_path)
+    # どちらかの ref が不正なら、時間のかかる実行を始める前に失敗させる。
+    targets = [resolve_sha(repo, base), resolve_sha(repo, head)]
     with tempfile.TemporaryDirectory(prefix="local-ci-compare-") as temp:
-        label = "自動検出（各コミット）"
-        chosen: Path | None = None
-        if config_path is not None:
-            chosen = config_path.expanduser().resolve()
-            if not chosen.is_file():
-                raise ValueError(f"設定ファイルが見つかりません: {config_path}")
-            label = str(config_path)
-        else:
-            from_head = _head_config(repo, head, Path(temp))
+        if chosen is None:
+            from_head = _head_config(repo, targets[1][0], Path(temp))
             external = home() / "repos" / f"{repo_name(repo)}.yml"
             if from_head is not None:
                 chosen, label = from_head, f"{head}:.local-ci.yml"
             elif external.is_file():
                 chosen, label = external, f"LOCAL_CI_HOME/repos/{repo_name(repo)}.yml"
         results = []
-        for ref in (base, head):
+        for sha, ref_label in targets:
             results.append(
                 runner(
                     repo,
-                    ref=ref,
+                    ref=sha,
+                    ref_label=ref_label,
                     quiet=options.quiet,
                     stages=options.stages,
                     fail_fast=False,

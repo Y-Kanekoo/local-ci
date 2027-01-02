@@ -29,6 +29,8 @@ def make_repo(path: Path, config: str = ECHO_CONFIG, files: dict[str, str] | Non
     git(path, "init", "-q", "-b", "main")
     git(path, "config", "user.email", "test@example.com")
     git(path, "config", "user.name", "Test")
+    # 利用者のグローバルなフックをテスト用リポジトリで動かさない。
+    git(path, "config", "core.hooksPath", str(path / ".git" / "hooks"))
     commit(path, {".local-ci.yml": config, **(files or {})}, "初期設定")
     return path
 
