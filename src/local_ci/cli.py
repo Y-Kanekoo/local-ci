@@ -3,21 +3,78 @@
 import argparse
 import fnmatch
 import json
+import os
 import plistlib
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, suppress
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from local_ci import compare as compare_module
 from local_ci import notify
 from local_ci.config import STAGES, parse_stages
-from local_ci.runner import git, home, plan, run
+from local_ci.process import (
+    TERMINATION_SIGNALS,
+    SignalHandler,
+    atomic_write_text,
+    defer_signals,
+    fetch_commit,
+    gh,
+    restore_signals,
+    run_shielded,
+    validate_fetch_ref,
+)
+from local_ci.runner import NoJobsError, home, plan, run
 from local_ci.security import Redactor
+
+
+@contextmanager
+def _signals_as_interrupt() -> Iterator[None]:
+    """終了シグナルを KeyboardInterrupt に変え、後始末のあとで最初のシグナルにより終了する。"""
+    received: list[int] = []
+    previous: dict[signal.Signals, SignalHandler] = {}
+    interrupt: KeyboardInterrupt | None = None
+
+    def handler(signum: int, _frame: object) -> None:
+        first = not received
+        received.append(signum)
+        # 2 回目以降の SIGTERM / SIGHUP は無視する。Ctrl-C は長い after を打ち切れる。
+        if first or signum == signal.SIGINT:
+            raise KeyboardInterrupt
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for item in TERMINATION_SIGNALS:
+                current = signal.getsignal(item)
+                # 無視（nohup）や、呼び出し元が設定したハンドラは変えない。
+                if current in (signal.SIG_DFL, signal.default_int_handler):
+                    previous[item] = current
+                    signal.signal(item, handler)
+        yield
+    except KeyboardInterrupt as error:
+        interrupt = error
+    finally:
+        try:
+            restore_signals(previous)
+        except KeyboardInterrupt as error:
+            interrupt = interrupt or error
+    if received and received[0] != signal.SIGINT:
+        for stream in (sys.stdout, sys.stderr):
+            with suppress(OSError, ValueError):
+                stream.flush()
+        os.kill(os.getpid(), received[0])
+    if interrupt is not None:
+        raise interrupt
 
 
 def _global_config() -> dict[str, object]:
@@ -71,7 +128,7 @@ def _publish(
     for path in paths:
         written = notify.write_output(path, summary, redactor)
         if not getattr(args, "quiet", False):
-            print(f"集計を書き出しました: {written}", file=sys.stderr)
+            print(redactor.redact(f"集計を書き出しました: {written}"), file=sys.stderr)
     if getattr(args, "discord", False) or config.get("discord") is True:
         env_name = str(config.get("discord_webhook_env") or notify.DEFAULT_WEBHOOK_ENV)
         try:
@@ -100,7 +157,14 @@ def _run_all(args: argparse.Namespace) -> int:
     stages = parse_stages(args.stage)
     fail_fast = True if args.fail_fast else None
     results = []
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    cancel = threading.Event()
+    executor = ThreadPoolExecutor(max_workers=workers)
+
+    def stop() -> None:
+        cancel.set()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    try:
         futures = {
             executor.submit(
                 run,
@@ -110,6 +174,7 @@ def _run_all(args: argparse.Namespace) -> int:
                 progress_repo=True,
                 stages=stages,
                 fail_fast=fail_fast,
+                cancel=cancel,
             ): repo
             for repo in repos
         }
@@ -120,9 +185,85 @@ def _run_all(args: argparse.Namespace) -> int:
             except Exception as error:
                 results.append(_error_result(repo.name, error))
                 print(Redactor().redact(f"警告: {repo.name}: {error}"), file=sys.stderr)
+    finally:
+        # 中断時は待機中を始めず、実行中は止めて after が終わるまで待つ。集計は出さない。
+        run_shielded(stop)
     summary = _publish(results, args, config, latest=True)
-    print(notify.render_markdown(summary), end="")
+    print(Redactor().redact(notify.render_markdown(summary)), end="")
     return 0 if summary["status"] == "success" else 1
+
+
+def _write_state(path: Path, state: dict[str, str]) -> None:
+    atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+def _load_state(path: Path) -> dict[str, str]:
+    """watch の記録を読む。壊れていれば退避し、使える項目だけで続行する。
+
+    読み取りや退避に失敗したら OSError にし、元のファイルは変えない。
+    """
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        data = None
+    entries = data if isinstance(data, dict) else {}
+    state = {
+        key: value
+        for key, value in entries.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+    if isinstance(data, dict) and len(state) == len(data):
+        return state
+    stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+    backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+    with defer_signals():
+        created = False
+        try:
+            fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            created = True
+            with os.fdopen(fd, "wb") as file:
+                file.write(raw)
+                file.flush()
+                os.fsync(file.fileno())
+        except BaseException:
+            if created:
+                backup.unlink(missing_ok=True)
+            raise
+        # 複製が残ってから置き換えるので、state.json がない瞬間はできない。
+        _write_state(path, state)
+    message = (
+        f"警告: {path} が壊れていたため {backup.name} に退避し、{len(state)} 件を引き継ぎました。"
+        "記録を失った PR とブランチは、もう一度実行します"
+    )
+    print(Redactor().redact(message), file=sys.stderr)
+    return state
+
+
+def _watch_target(
+    repo: Path,
+    key: str,
+    sha: str,
+    label: str,
+    state: dict[str, str],
+    state_path: Path,
+    **run_args: Any,
+) -> dict[str, object]:
+    """1 つの PR またはブランチを実行し、再試行しても変わらない結果だけを記録する。"""
+    try:
+        result = run(repo, **run_args)
+        print(Redactor().redact(f"{repo.name} {label}: {result['status']}"))
+    except Exception as error:
+        print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
+        result = _error_result(repo.name, error)
+        if not isinstance(error, NoJobsError):
+            return result
+    state[key] = sha
+    _write_state(state_path, state)
+    return result
 
 
 def _watch_repo(
@@ -134,61 +275,34 @@ def _watch_repo(
 ) -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     try:
-        output = subprocess.run(
-            ["gh", "pr", "list", "--json", "number,headRefOid,headRefName"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        prs = json.loads(output.stdout)
-    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        prs = json.loads(gh(repo, "pr", "list", "--json", "number,headRefOid,headRefName"))
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
         print(
             Redactor().redact(f"警告: {repo.name} の PR 取得に失敗: {error}"),
             file=sys.stderr,
         )
         prs = []
     for pr in prs:
-        key = f"{repo}:pr:{pr['number']}"
-        sha = pr["headRefOid"]
+        key, sha = f"{repo}:pr:{pr['number']}", pr["headRefOid"]
         if state.get(key) == sha:
             continue
-        try:
-            result = run(repo, pr=pr["number"], report=report)
-            state[key] = sha
-            results.append(result)
-            print(f"{repo.name} PR #{pr['number']}: {result['status']}")
-        except Exception as error:
-            print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
-            results.append(_error_result(repo.name, error))
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        label = f"PR #{pr['number']}"
+        target = {"pr": pr["number"], "report": report}
+        results.append(_watch_target(repo, key, sha, label, state, state_path, **target))
     for branch in branches:
         try:
-            git(repo, "fetch", "origin", branch)
-            sha = git(repo, "rev-parse", "FETCH_HEAD^{commit}")
-        except (OSError, subprocess.CalledProcessError) as error:
+            sha = fetch_commit(repo, branch)
+        except (OSError, subprocess.SubprocessError) as error:
             print(
                 Redactor().redact(f"警告: {repo.name} の {branch} を取得できません: {error}"),
                 file=sys.stderr,
             )
             continue
         key = f"{repo}:branch:{branch}"
-        if state.get(key) != sha:
-            try:
-                result = run(repo, ref=sha, report=report)
-                state[key] = sha
-                results.append(result)
-                print(f"{repo.name} {branch}: {result['status']}")
-            except Exception as error:
-                print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
-                results.append(_error_result(repo.name, error))
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(
-                json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
+        if state.get(key) == sha:
+            continue
+        target = {"ref": sha, "report": report}
+        results.append(_watch_target(repo, key, sha, branch, state, state_path, **target))
     return results
 
 
@@ -196,6 +310,10 @@ def _watch(args: argparse.Namespace) -> int:
     import time
 
     config = _global_config()
+    # 設定の誤りなので、どのリポジトリや PR にも触れる前に失敗させる。
+    branches = [
+        validate_fetch_ref(branch) for branch in args.branches or _patterns(config.get("branches"))
+    ]
     root = Path(args.root or config.get("root") or "~/Projects").expanduser()
     configured = config.get("watch_repos")
     if configured:
@@ -203,8 +321,7 @@ def _watch(args: argparse.Namespace) -> int:
     else:
         repos = scan_repos(root, _patterns(config.get("include")), _patterns(config.get("exclude")))
     state_path = home() / "state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    branches = args.branches or _patterns(config.get("branches"))
+    state = _load_state(state_path)
     report = args.report or str(config.get("report", "none"))
     while True:
         cycle: list[dict[str, object]] = []
@@ -377,7 +494,7 @@ def _run_command(args: argparse.Namespace) -> int:
         stages=parse_stages(args.stage),
         fail_fast=True if args.fail_fast else None,
     )
-    print(f"{result['repo']}: {result['status']} ({result['run_dir']})")
+    print(Redactor().redact(f"{result['repo']}: {result['status']} ({result['run_dir']})"))
     if args.output or args.discord:
         _publish([result], args, _global_config())
     return 0 if result["status"] == "success" else 1
@@ -417,13 +534,15 @@ def _compare_command(args: argparse.Namespace) -> int:
             quiet=args.quiet,
         ),
     )
+    redactor = Redactor()
     if args.output:
-        written = compare_module.write_output(Path(args.output), comparison)
-        print(f"比較結果を書き出しました: {written}", file=sys.stderr)
+        written = compare_module.write_output(Path(args.output), comparison, redactor)
+        print(redactor.redact(f"比較結果を書き出しました: {written}"), file=sys.stderr)
     if args.json:
-        print(json.dumps(comparison, ensure_ascii=False, indent=2))
+        data = compare_module.redact_comparison(comparison, redactor)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        print(compare_module.render_markdown(comparison), end="")
+        print(redactor.redact(compare_module.render_markdown(comparison)), end="")
     return 0 if comparison["status"] == "ok" else 1
 
 
@@ -450,6 +569,12 @@ def _cron_command(_args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    with _signals_as_interrupt():
+        return _dispatch(args)
+    return 1
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     try:
         handler = {
             "run": _run_command,
@@ -463,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         }.get(args.command)
         if handler is not None:
             return handler(args)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(Redactor().redact(f"エラー: {error}"), file=sys.stderr)
         return 1
     return 1

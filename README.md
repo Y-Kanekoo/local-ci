@@ -1,10 +1,10 @@
 # local-ci
 
-GitHub Actions の実行枠に依存せず、macOS 上の専用 git worktree で CI ジョブを実行します。既定では現在の `HEAD` コミットを対象にし、未コミットの変更は含めません。実行後に作成した worktree を削除し、作業中のチェックアウトのファイル、HEAD、index を変更しません。
+GitHub Actions の実行枠に依存せず、macOS 上の専用 git worktree で CI ジョブを実行します。既定では現在の `HEAD` コミットを対象にし、未コミットの変更は含めません。実行後（Ctrl-C、SIGTERM、SIGHUP による中断時も含む）に作成した worktree を削除し、作業中のチェックアウトのファイル、HEAD、index、ブランチを変更しません。git フックの中から起動しても同じです（`GIT_DIR` や `GIT_INDEX_FILE` など、対象リポジトリを変える 16 個の環境変数を、`local-ci` の git / gh とジョブの両方から除きます。`GIT_SSH_COMMAND` や `GIT_CONFIG_*` など認証に使う変数は残します）。
 
 ## インストール
 
-Python 3.11 以上、`uv`、`git` が必要です。GitHub 報告と PR 監視には `gh` が必要です。
+Python 3.11 以上、`uv`、`git` 2.30 以上（`git rev-parse --end-of-options` を使うため）が必要です。GitHub 報告と PR 監視には `gh` が必要です。
 
 ```sh
 uv tool install git+https://github.com/Y-Kanekoo/local-ci
@@ -27,6 +27,14 @@ local-ci logs my-app
 設定の優先順位は、対象コミットの `.local-ci.yml`、`$LOCAL_CI_HOME/repos/<repo名>.yml`、自動検出です。外部設定は対象リポジトリへコミットせずに使えます。`config_source` を `result.json`、`summary.md`、`plan` に記録します。`--only` / `--skip` は `kind` のカンマ区切り、`--stage` はステージ（下記）のカンマ区切りで、併用すると両方の条件に合うジョブだけを実行します。`--keep-worktree` で作成した worktree を残せます。`LOCAL_CI_HOME` で保存先（既定 `~/.local-ci`）を変更できます。
 
 `run` は各ジョブ・フックの開始と終了を stderr に表示します。`--quiet` で抑制できます。`run-all` では行の先頭にリポジトリ名を表示します。`plan` は指定 ref の一時 worktree で設定とファイルを読み、ジョブの名前・kind・workdir・コマンド・ステージ・スキップ予定と理由、`fail_fast` を表示してから worktree を削除します。`--json`、`--stage` も利用できます。
+
+### 中断と後始末
+
+- SIGTERM と SIGHUP も Ctrl-C と同じく、ジョブを停止し、`after` と worktree の削除を終えてから終了します。終了状態は最初に届いたシグナルに従います。`nohup` で無視している SIGHUP はそのまま無視します。
+- ジョブの成否が決まった後に中断しても、`result.json` と commit status の結果は変わりません。
+- worktree を削除できなくてもジョブの結果は変えず、警告を表示します。SIGKILL と電源断では後始末できません。
+- `run-all` を中断すると、実行中のリポジトリを止め、待機中のリポジトリは始めません。`latest.md` / `latest.json` の更新と Discord への送信も行いません。
+- 正常に終わったジョブが残した常駐プロセスは停止しません（`before` で起動したサービスを後続が使うため）。`after` で停止してください。
 
 ## 2層 CI の恒久運用（ゲート）
 
@@ -110,11 +118,11 @@ jobs:
 include_auto: false
 ```
 
-`kind` は `setup` / `lint` / `typecheck` / `test` / `build` / `api` / `e2e`。ステージ順・kind 順に安定ソートし、モノレポでも全 setup を先に実行します。設定に書いた順を維持する場合だけ `order: config` を指定します。`timeout` の既定は 1800 秒です。`setup` は選択されたジョブに共通の前処理です。`needs_services: true` のジョブは外部サービスが必要なため `skipped` にします。サービスをフックで起動して実行する場合はこの値を外します。`skip: true` は明示的なスキップです。`allow_failure: true` の失敗は `failed (allowed)` と表示し、全体の失敗には含めません。`include_auto: true` は名前が重複しない自動検出ジョブを追加します。さらに [examples](examples) を参照してください。
+`kind` は `setup` / `lint` / `typecheck` / `test` / `build` / `api` / `e2e`。ステージ順・kind 順に安定ソートし、モノレポでも全 setup を先に実行します。設定に書いた順を維持する場合だけ `order: config` を指定します。`timeout` の既定は 1800 秒です。時間を超えたジョブは、出力を閉じていても、プロセスグループごと SIGTERM、最大 1 秒後に SIGKILL で停止し、`timeout` にします。`setup` は選択されたジョブに共通の前処理です。`needs_services: true` のジョブは外部サービスが必要なため `skipped` にします。サービスをフックで起動して実行する場合はこの値を外します。`skip: true` は明示的なスキップです。`allow_failure: true` の失敗は `failed (allowed)` と表示し、全体の失敗には含めません。`include_auto: true` は名前が重複しない自動検出ジョブを追加します。さらに [examples](examples) を参照してください。
 
 ### サービスの起動と停止
 
-`before` はジョブの前に実行します。失敗した場合、以降のジョブをスキップし、全体を failure にします。`after` は成功・失敗・Ctrl-C のいずれでも実行し、その結果は全体ステータスに影響しません。各要素に `name`、`run`、`workdir`、`env`、`timeout` を指定できます。`run` の `{repo}`、`{sha}`、`{short_sha}`、`{worktree}` は実行時に展開します。フックの結果とログも保存します。
+`before` はジョブの前に実行します。失敗した場合、以降のジョブをスキップし、全体を failure にします。`after` は成功・失敗・中断（Ctrl-C、SIGTERM、SIGHUP）のいずれでも実行し、その結果は全体ステータスに影響しません。`after` の実行中に届いた SIGTERM / SIGHUP は `after` を終えてから扱い、Ctrl-C は `after` を打ち切って後始末へ進みます。各要素に `name`、`run`、`workdir`、`env`、`timeout` を指定できます。`run` の `{repo}`、`{sha}`、`{short_sha}`、`{worktree}` は実行時に展開します。フックの結果とログも保存します。
 
 ```yaml
 before:
@@ -162,12 +170,13 @@ local-ci compare . --base <修正前のSHA> --stage static,unit --output compare
 ```
 
 - 設定は1つに固定して両方に当てます。優先順は `--config` → head の `.local-ci.yml` → `LOCAL_CI_HOME/repos/<name>.yml`。どれも無いときだけ各コミットの自動検出になり、設定の出所が違えば警告します。
+- 最初に base と head の両方をコミットの SHA に確定します（ローカルになければ取得します）。どちらかが不正なら、ジョブを 1 つも実行せずに終了コード 1 です。
 - fail_fast は常に無効にして全段階を実行します（前段の失敗で後段の回帰が隠れないように）。
 - ジョブ名で突き合わせ、ジョブ・段階ごとに「回帰」「head だけにあるジョブの失敗」「もともと失敗」「修正」を表示します。回帰（head だけのジョブの失敗を含む）があると終了コード 1 です。
 
 ## 結果と GitHub 報告
 
-ログ、`result.json`、`summary.md` は `~/.local-ci/runs/<repo>/<日時>-<sha7>/` に保存します。`local-ci logs <repo>` は最新の summary を表示します。`--report status` は `local-ci/<ジョブ名>` と `local-ci/overall` の commit status を `gh api` で送信します。`--report comment` は PR にサマリと失敗ログ末尾 40 行をコメントし、同じマーカーのコメントがあれば編集します。既定は `--report none` です。`--dry-run-report` は送信内容を表示します。gh の失敗はジョブ結果を変えません。
+ログ、`result.json`、`summary.md` は `~/.local-ci/runs/<repo>/<日時>-<sha7>/` に保存します。`local-ci logs <repo>` は最新の summary を表示します。`--report status` は `local-ci/<ジョブ名>` と `local-ci/overall` の commit status を `gh api` で送信します。`--report comment` は PR にサマリと失敗ログ末尾 40 行をコメントし、同じマーカーのコメントがあれば編集します。既定は `--report none` です。`--dry-run-report` は送信内容を表示します。gh の失敗と 30 秒を超えた応答待ちは、理由（マスク済み）を警告に表示し、ジョブ結果を変えません。
 
 ## 集計の出力（ファイル / Discord）
 
@@ -188,7 +197,9 @@ local-ci run-all --root ~/Projects --include 'app-*' --exclude 'app-old' --jobs 
 local-ci watch --once --root ~/Projects --branches main --report status
 ```
 
-`run-all` は root 直下の `.git` **ディレクトリ**を持つメインチェックアウトを対象とし、`.git` ファイルの worktree は除外します。`watch` は `gh pr list` の PR head SHA と指定ブランチの新コミットを `~/.local-ci/state.json` で記録します。未実行の組だけ実行します。継続監視時の間隔は `--interval` 秒（既定 900）。グローバル設定 `~/.local-ci/config.yml` の例:
+`run-all` は root 直下の `.git` **ディレクトリ**を持つメインチェックアウトを対象とし、`.git` ファイルの worktree は除外します。`watch` は `gh pr list` の PR head SHA と指定ブランチの新コミットを `~/.local-ci/state.json`（権限 0600）で記録します。未実行の組だけ実行します。実行対象のジョブがないコミットも記録し、報告は 1 回だけです（外部設定を後から足した場合は、`run` で手動実行するか新しいコミットを待ってください）。取得の失敗や設定の誤りでは記録せず、次の周期で再試行します。
+
+`state.json` が壊れていれば `state.json.corrupt-<日時>` に退避し、読める項目だけを引き継いで続行します。失われた PR とブランチは 1 回ずつ再実行し、commit status も再送します。同じ `LOCAL_CI_HOME` で複数の `watch` を同時に動かすと、後から書いた側の記録が残り、失われた項目は再実行されます。継続監視時の間隔は `--interval` 秒（既定 900）。グローバル設定 `~/.local-ci/config.yml` の例:
 
 ```yaml
 root: ~/Projects
@@ -213,6 +224,15 @@ local-ci cron print
 
 ## 秘密情報と制限
 
-秘密を示す名前の環境変数（値 6 文字以上）と既知のトークン、秘密鍵、Basic 認証 URL、Bearer ヘッダーを保存前にマスクします。ジョブには `GH_TOKEN` と `GITHUB_TOKEN` を既定で渡しません。必要な場合だけジョブの `pass_env` に明示します。親プロセスの Python 仮想環境・Conda・uv 環境変数と npm の `npm_config_*` / `npm_lifecycle_*` / `npm_package_*` を子プロセスから除外し、親の `VIRTUAL_ENV/bin` も PATH から外します。マスクは未知形式の秘密を完全には検出できないため、CI 設定と実行コマンドに秘密値を直書きしないでください。
+次の値を、ログ・結果・集計・`compare` の出力・画面表示・GitHub / Discord への送信の前にマスクします。
 
-ジョブはローカルの権限で動くため、信頼できるリポジトリと設定だけ実行してください。コマンドはシェル経由で起動せず、基本的な破壊的コマンドを拒否しますが、任意のプログラム内部の副作用までは制限しません。外部サービス、ブラウザ、言語ツールは自動インストールしません。対象の ref がローカルになければ `git fetch origin` を試みるため、その場合だけネットワークが必要です。
+- 秘密を示す名前の環境変数の値（6 文字以上）。複数行の値は、行ごと（前後の空白を除いて 6 文字以上）にもマスクします
+- 既知の形式のトークン、秘密鍵（PGP 形式を含む）、URL の `user:password@` と `token@`、`Authorization` ヘッダーの Bearer / Basic / token
+
+JSON（`result.json`、`plan --json`、集計と `compare` の JSON）は値ごとにマスクするため、構造は壊れません。`status`・`kind`・`stage`・`phase`・`sha` と `compare` の判定はプログラムが決めた値なので、環境変数の値と一致してもそのまま残します。
+
+マスクには次の制限があります。6 文字未満の値や行は対象外です。ログに JSON として出力され、`"` や `\` がエスケープされた秘密は一致しません。`END` のない秘密鍵は、同じコマンドの残りのログをすべて隠します。未知の形式の秘密も検出できないため、CI 設定と実行コマンドに秘密値を直書きしないでください。
+
+ジョブには `GH_TOKEN` と `GITHUB_TOKEN` を既定で渡しません。必要な場合だけジョブの `pass_env` に明示します。親プロセスの Python 仮想環境・Conda・uv 環境変数と npm の `npm_config_*` / `npm_lifecycle_*` / `npm_package_*` を子プロセスから除外し、親の `VIRTUAL_ENV/bin` も PATH から外します。
+
+ジョブはローカルの権限で動くため、信頼できるリポジトリと設定だけ実行してください。コマンドはシェル経由で起動せず、基本的な破壊的コマンドを拒否しますが、任意のプログラム内部の副作用までは制限しません。外部サービス、ブラウザ、言語ツールは自動インストールしません。対象の ref がローカルになければ `git fetch origin` を試みるため、その場合だけネットワークが必要です。取得する ref と `watch` の `branches` には、`-` で始まる値と `main:refs/heads/x` のような refspec を指定できません（git のオプションとして動いたり、手元のブランチを書き換えたりするのを防ぐため）。
