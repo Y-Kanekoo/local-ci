@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, TextIO
 
 from local_ci.config import STAGE_ORDER, STAGES, Config, Job, command_args, load_config
 from local_ci.notify import FAILED, stage_summary
-from local_ci.security import Redactor
+from local_ci.security import RESULT_KEYS, Redactor
 
 if TYPE_CHECKING:
     from local_ci.report import Reporter
@@ -178,6 +178,7 @@ def _execute(
         return "skipped", None, False, False
     log.write(redactor.redact(f"$ {command}\n"))
     log.flush()
+    redactor = redactor.stream()
     process = subprocess.Popen(
         args,
         cwd=environment.cwd,
@@ -452,7 +453,8 @@ def plan(repo: Path, ref: str | None = None) -> dict[str, object]:
                 "before": [_planned_job(job, worktree) for job in config.before],
                 "after": [_planned_job(job, worktree) for job in config.after],
             }
-            return json.loads(Redactor().redact(json.dumps(result, ensure_ascii=False)))
+            masked: dict[str, object] = Redactor().redact_data(result, preserve_keys=RESULT_KEYS)
+            return masked
         finally:
             if created:
                 git(repo, "worktree", "remove", "--force", str(worktree))
@@ -668,9 +670,9 @@ def run(
             reporter.status("overall", "error", "local-ci の実行エラー")
         raise
     finally:
+        data = redactor.redact_data(result, preserve_keys=RESULT_KEYS)
         (run_dir / "result.json").write_text(
-            redactor.redact(json.dumps(result, ensure_ascii=False, indent=2)) + "\n",
-            encoding="utf-8",
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         (run_dir / "summary.md").write_text(_summary(result, redactor), encoding="utf-8")
         if created and not options.keep_worktree:

@@ -22,6 +22,7 @@ from typing import Any
 from local_ci.config import STAGE_ORDER
 from local_ci.notify import FAILED
 from local_ci.runner import git, home, repo_name, run
+from local_ci.security import RESULT_KEYS, Redactor
 
 RunFunc = Callable[..., dict[str, Any]]
 
@@ -236,11 +237,23 @@ def compare(
     return build_comparison(results[0], results[1], label)
 
 
-def write_output(path: Path, comparison: dict[str, Any]) -> Path:
+def redact_comparison(comparison: dict[str, Any], redactor: Redactor) -> dict[str, Any]:
+    """JSON 出力用にマスクする。判定と状態名は変えない。"""
+    keys = RESULT_KEYS | {"category"}
+    data: dict[str, Any] = redactor.redact_data(comparison, preserve_keys=keys)
+    # jobs[].base / head は状態名。最上位の base / head（ref などの辞書）とは別に扱う。
+    data["jobs"] = redactor.redact_data(comparison["jobs"], preserve_keys=keys | {"base", "head"})
+    return data
+
+
+def write_output(path: Path, comparison: dict[str, Any], redactor: Redactor | None = None) -> Path:
+    redactor = redactor or Redactor()
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix == ".json":
-        path.write_text(json.dumps(comparison, ensure_ascii=False, indent=2) + "\n", "utf-8")
+        data = redact_comparison(comparison, redactor)
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     else:
-        path.write_text(render_markdown(comparison), encoding="utf-8")
+        text = redactor.redact(render_markdown(comparison))
+    path.write_text(text, encoding="utf-8")
     return path

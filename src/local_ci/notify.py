@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from local_ci.config import KIND_STAGE, STAGE_ORDER
-from local_ci.security import Redactor
+from local_ci.security import RESULT_KEYS, Redactor
 
 DEFAULT_WEBHOOK_ENV = "LOCAL_CI_DISCORD_WEBHOOK_URL"
 DISCORD_HOSTS = {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
@@ -180,10 +180,13 @@ def write_output(path: Path, summary: dict[str, object], redactor: Redactor | No
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix.lower() == ".json":
-        text = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+        data = redactor.redact_data(
+            summary, preserve_keys=RESULT_KEYS, preserve_dict_values_under=frozenset({"stages"})
+        )
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     else:
-        text = render_markdown(summary)
-    path.write_text(redactor.redact(text), encoding="utf-8")
+        text = redactor.redact(render_markdown(summary))
+    path.write_text(text, encoding="utf-8")
     return path
 
 

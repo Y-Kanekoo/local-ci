@@ -71,7 +71,7 @@ def _publish(
     for path in paths:
         written = notify.write_output(path, summary, redactor)
         if not getattr(args, "quiet", False):
-            print(f"集計を書き出しました: {written}", file=sys.stderr)
+            print(redactor.redact(f"集計を書き出しました: {written}"), file=sys.stderr)
     if getattr(args, "discord", False) or config.get("discord") is True:
         env_name = str(config.get("discord_webhook_env") or notify.DEFAULT_WEBHOOK_ENV)
         try:
@@ -121,7 +121,7 @@ def _run_all(args: argparse.Namespace) -> int:
                 results.append(_error_result(repo.name, error))
                 print(Redactor().redact(f"警告: {repo.name}: {error}"), file=sys.stderr)
     summary = _publish(results, args, config, latest=True)
-    print(notify.render_markdown(summary), end="")
+    print(Redactor().redact(notify.render_markdown(summary)), end="")
     return 0 if summary["status"] == "success" else 1
 
 
@@ -157,7 +157,7 @@ def _watch_repo(
             result = run(repo, pr=pr["number"], report=report)
             state[key] = sha
             results.append(result)
-            print(f"{repo.name} PR #{pr['number']}: {result['status']}")
+            print(Redactor().redact(f"{repo.name} PR #{pr['number']}: {result['status']}"))
         except Exception as error:
             print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
             results.append(_error_result(repo.name, error))
@@ -181,7 +181,7 @@ def _watch_repo(
                 result = run(repo, ref=sha, report=report)
                 state[key] = sha
                 results.append(result)
-                print(f"{repo.name} {branch}: {result['status']}")
+                print(Redactor().redact(f"{repo.name} {branch}: {result['status']}"))
             except Exception as error:
                 print(Redactor().redact(f"警告: {key}: {error}"), file=sys.stderr)
                 results.append(_error_result(repo.name, error))
@@ -377,7 +377,7 @@ def _run_command(args: argparse.Namespace) -> int:
         stages=parse_stages(args.stage),
         fail_fast=True if args.fail_fast else None,
     )
-    print(f"{result['repo']}: {result['status']} ({result['run_dir']})")
+    print(Redactor().redact(f"{result['repo']}: {result['status']} ({result['run_dir']})"))
     if args.output or args.discord:
         _publish([result], args, _global_config())
     return 0 if result["status"] == "success" else 1
@@ -417,13 +417,15 @@ def _compare_command(args: argparse.Namespace) -> int:
             quiet=args.quiet,
         ),
     )
+    redactor = Redactor()
     if args.output:
-        written = compare_module.write_output(Path(args.output), comparison)
-        print(f"比較結果を書き出しました: {written}", file=sys.stderr)
+        written = compare_module.write_output(Path(args.output), comparison, redactor)
+        print(redactor.redact(f"比較結果を書き出しました: {written}"), file=sys.stderr)
     if args.json:
-        print(json.dumps(comparison, ensure_ascii=False, indent=2))
+        data = compare_module.redact_comparison(comparison, redactor)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        print(compare_module.render_markdown(comparison), end="")
+        print(redactor.redact(compare_module.render_markdown(comparison)), end="")
     return 0 if comparison["status"] == "ok" else 1
 
 
