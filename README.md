@@ -1,6 +1,6 @@
 # local-ci
 
-GitHub Actions の実行枠に依存せず、macOS 上の専用 git worktree で CI ジョブを実行します。既定では現在の `HEAD` コミットを対象にし、未コミットの変更は含めません。実行後に作成した worktree を削除し、作業中のチェックアウトのファイル、HEAD、index、ブランチを変更しません。git フックの中から起動しても同じです（`GIT_DIR` や `GIT_INDEX_FILE` など、対象リポジトリを変える 16 個の環境変数を、`local-ci` の git / gh とジョブの両方から除きます。`GIT_SSH_COMMAND` や `GIT_CONFIG_*` など認証に使う変数は残します）。
+GitHub Actions の実行枠に依存せず、macOS 上の専用 git worktree で CI ジョブを実行します。既定では現在の `HEAD` コミットを対象にし、未コミットの変更は含めません。実行後（Ctrl-C、SIGTERM、SIGHUP による中断時も含む）に作成した worktree を削除し、作業中のチェックアウトのファイル、HEAD、index、ブランチを変更しません。git フックの中から起動しても同じです（`GIT_DIR` や `GIT_INDEX_FILE` など、対象リポジトリを変える 16 個の環境変数を、`local-ci` の git / gh とジョブの両方から除きます。`GIT_SSH_COMMAND` や `GIT_CONFIG_*` など認証に使う変数は残します）。
 
 ## インストール
 
@@ -27,6 +27,14 @@ local-ci logs my-app
 設定の優先順位は、対象コミットの `.local-ci.yml`、`$LOCAL_CI_HOME/repos/<repo名>.yml`、自動検出です。外部設定は対象リポジトリへコミットせずに使えます。`config_source` を `result.json`、`summary.md`、`plan` に記録します。`--only` / `--skip` は `kind` のカンマ区切り、`--stage` はステージ（下記）のカンマ区切りで、併用すると両方の条件に合うジョブだけを実行します。`--keep-worktree` で作成した worktree を残せます。`LOCAL_CI_HOME` で保存先（既定 `~/.local-ci`）を変更できます。
 
 `run` は各ジョブ・フックの開始と終了を stderr に表示します。`--quiet` で抑制できます。`run-all` では行の先頭にリポジトリ名を表示します。`plan` は指定 ref の一時 worktree で設定とファイルを読み、ジョブの名前・kind・workdir・コマンド・ステージ・スキップ予定と理由、`fail_fast` を表示してから worktree を削除します。`--json`、`--stage` も利用できます。
+
+### 中断と後始末
+
+- SIGTERM と SIGHUP も Ctrl-C と同じく、ジョブを停止し、`after` と worktree の削除を終えてから終了します。終了状態は最初に届いたシグナルに従います。`nohup` で無視している SIGHUP はそのまま無視します。
+- ジョブの成否が決まった後に中断しても、`result.json` と commit status の結果は変わりません。
+- worktree を削除できなくてもジョブの結果は変えず、警告を表示します。SIGKILL と電源断では後始末できません。
+- `run-all` を中断すると、実行中のリポジトリを止め、待機中のリポジトリは始めません。`latest.md` / `latest.json` の更新と Discord への送信も行いません。
+- 正常に終わったジョブが残した常駐プロセスは停止しません（`before` で起動したサービスを後続が使うため）。`after` で停止してください。
 
 ## 2層 CI の恒久運用（ゲート）
 
@@ -110,11 +118,11 @@ jobs:
 include_auto: false
 ```
 
-`kind` は `setup` / `lint` / `typecheck` / `test` / `build` / `api` / `e2e`。ステージ順・kind 順に安定ソートし、モノレポでも全 setup を先に実行します。設定に書いた順を維持する場合だけ `order: config` を指定します。`timeout` の既定は 1800 秒です。`setup` は選択されたジョブに共通の前処理です。`needs_services: true` のジョブは外部サービスが必要なため `skipped` にします。サービスをフックで起動して実行する場合はこの値を外します。`skip: true` は明示的なスキップです。`allow_failure: true` の失敗は `failed (allowed)` と表示し、全体の失敗には含めません。`include_auto: true` は名前が重複しない自動検出ジョブを追加します。さらに [examples](examples) を参照してください。
+`kind` は `setup` / `lint` / `typecheck` / `test` / `build` / `api` / `e2e`。ステージ順・kind 順に安定ソートし、モノレポでも全 setup を先に実行します。設定に書いた順を維持する場合だけ `order: config` を指定します。`timeout` の既定は 1800 秒です。時間を超えたジョブは、出力を閉じていても、プロセスグループごと SIGTERM、最大 1 秒後に SIGKILL で停止し、`timeout` にします。`setup` は選択されたジョブに共通の前処理です。`needs_services: true` のジョブは外部サービスが必要なため `skipped` にします。サービスをフックで起動して実行する場合はこの値を外します。`skip: true` は明示的なスキップです。`allow_failure: true` の失敗は `failed (allowed)` と表示し、全体の失敗には含めません。`include_auto: true` は名前が重複しない自動検出ジョブを追加します。さらに [examples](examples) を参照してください。
 
 ### サービスの起動と停止
 
-`before` はジョブの前に実行します。失敗した場合、以降のジョブをスキップし、全体を failure にします。`after` は成功・失敗・Ctrl-C のいずれでも実行し、その結果は全体ステータスに影響しません。各要素に `name`、`run`、`workdir`、`env`、`timeout` を指定できます。`run` の `{repo}`、`{sha}`、`{short_sha}`、`{worktree}` は実行時に展開します。フックの結果とログも保存します。
+`before` はジョブの前に実行します。失敗した場合、以降のジョブをスキップし、全体を failure にします。`after` は成功・失敗・中断（Ctrl-C、SIGTERM、SIGHUP）のいずれでも実行し、その結果は全体ステータスに影響しません。`after` の実行中に届いた SIGTERM / SIGHUP は `after` を終えてから扱い、Ctrl-C は `after` を打ち切って後始末へ進みます。各要素に `name`、`run`、`workdir`、`env`、`timeout` を指定できます。`run` の `{repo}`、`{sha}`、`{short_sha}`、`{worktree}` は実行時に展開します。フックの結果とログも保存します。
 
 ```yaml
 before:

@@ -3,6 +3,8 @@
 import json
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -62,3 +64,46 @@ def install_command(directory: Path, name: str, script: str) -> None:
 
 def prepend_path(directory: Path) -> str:
     return f"{directory}{os.pathsep}{os.environ['PATH']}"
+
+
+def start_cli(*args: str, setup: str = "", hangup: str = "SIG_DFL") -> subprocess.Popen[str]:
+    """CLI を別プロセスで起動する。
+
+    launchd や nohup の下では SIGHUP の無視が継承されるため、ハンドラを明示する。
+    setup には、CLI を呼ぶ前に子プロセスで実行するコードを渡す。
+    """
+    code = (
+        "import signal, sys\n"
+        f"signal.signal(signal.SIGHUP, signal.{hangup})\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+        f"{setup}\n"
+        "from local_ci.cli import main\n"
+        "sys.exit(main(sys.argv[1:]))\n"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", code, *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def wait_for(path: Path, seconds: float = 15.0) -> str:
+    """ファイルに内容が書かれるまで待つ。"""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and (text := path.read_text(encoding="utf-8")):
+            return text
+        time.sleep(0.02)
+    raise AssertionError(f"時間内に作られませんでした: {path}")
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True

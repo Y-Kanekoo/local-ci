@@ -1,9 +1,13 @@
-"""git / gh の起動と ref の検証。"""
+"""git / gh の起動、ref の検証、シグナルの保留。"""
 
 import os
+import signal
 import subprocess
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
+from types import FrameType
 
 from local_ci.security import Redactor
 
@@ -28,6 +32,8 @@ GIT_ISOLATION_ENV_VARS: tuple[str, ...] = (
     "GIT_CONFIG",
 )
 GH_TIMEOUT_SECONDS = 30
+TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+SignalHandler = Callable[[int, FrameType | None], object] | int | None
 
 
 class _ToolError(subprocess.CalledProcessError):
@@ -118,3 +124,74 @@ def fetch_commit(repo: Path, ref: object) -> str:
     """origin から 1 つの ref を取得し、コミットの SHA を返す。ローカルのブランチは更新しない。"""
     git(repo, "fetch", "--", "origin", validate_fetch_ref(ref))
     return local_commit(repo, "FETCH_HEAD")
+
+
+def restore_signals(previous: Mapping[signal.Signals, SignalHandler]) -> None:
+    """ハンドラを登録と逆の順（SIGINT が最後）に戻す。
+
+    戻したばかりのハンドラは、次を戻す前に例外を出し得る。残りが一時的なハンドラのままに
+    ならないよう、全部を戻し終えてから最初の例外を送出する。
+    """
+    remaining = list(previous.items())
+    interrupt: BaseException | None = None
+    while remaining:
+        try:
+            signal.signal(*remaining[-1])
+            remaining.pop()
+        except BaseException as error:
+            interrupt = interrupt or error
+    if interrupt is not None:
+        raise interrupt
+
+
+@contextmanager
+def defer_signals(*signals: signal.Signals) -> Iterator[None]:
+    """シグナル（省略時は終了系すべて）を保留し、抜けるときに最初の 1 つを届け直す。
+
+    メインスレッド以外では何もしない。無視されているシグナルは変えず、nohup を維持する。
+    pthread_sigmask は子プロセスに継承され、ジョブに SIGTERM が届かなくなるため使わない。
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending: list[int] = []
+    previous: dict[signal.Signals, SignalHandler] = {}
+    try:
+        for item in signals or TERMINATION_SIGNALS:
+            handler = signal.getsignal(item)
+            if handler is None or handler is signal.SIG_IGN:
+                continue
+            previous[item] = handler
+            signal.signal(item, lambda signum, _frame: pending.append(signum))
+        yield
+    finally:
+        try:
+            restore_signals(previous)
+        finally:
+            if pending:
+                signal.raise_signal(pending[0])
+
+
+def run_shielded(action: Callable[[], None]) -> None:
+    """action を最後まで実行してから、途中で届いた割り込みを送出する。
+
+    保留を設定する直前に割り込まれると action をやり直すので、action は 2 回実行しても
+    安全に作る。
+    """
+    interrupt: KeyboardInterrupt | None = None
+    finished = False
+    while not finished:
+        try:
+            with defer_signals():
+                try:
+                    action()
+                finally:
+                    finished = True
+        except KeyboardInterrupt as error:
+            interrupt = interrupt or error
+        except Exception as error:
+            if interrupt is None:
+                raise
+            raise interrupt from error
+    if interrupt is not None:
+        raise interrupt

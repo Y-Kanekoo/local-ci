@@ -3,12 +3,17 @@
 import argparse
 import fnmatch
 import json
+import os
 import plistlib
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import yaml
@@ -16,9 +21,56 @@ import yaml
 from local_ci import compare as compare_module
 from local_ci import notify
 from local_ci.config import STAGES, parse_stages
-from local_ci.process import fetch_commit, gh, validate_fetch_ref
+from local_ci.process import (
+    TERMINATION_SIGNALS,
+    SignalHandler,
+    fetch_commit,
+    gh,
+    restore_signals,
+    run_shielded,
+    validate_fetch_ref,
+)
 from local_ci.runner import home, plan, run
 from local_ci.security import Redactor
+
+
+@contextmanager
+def _signals_as_interrupt() -> Iterator[None]:
+    """終了シグナルを KeyboardInterrupt に変え、後始末のあとで最初のシグナルにより終了する。"""
+    received: list[int] = []
+    previous: dict[signal.Signals, SignalHandler] = {}
+    interrupt: KeyboardInterrupt | None = None
+
+    def handler(signum: int, _frame: object) -> None:
+        first = not received
+        received.append(signum)
+        # 2 回目以降の SIGTERM / SIGHUP は無視する。Ctrl-C は長い after を打ち切れる。
+        if first or signum == signal.SIGINT:
+            raise KeyboardInterrupt
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for item in TERMINATION_SIGNALS:
+                current = signal.getsignal(item)
+                # 無視（nohup）や、呼び出し元が設定したハンドラは変えない。
+                if current in (signal.SIG_DFL, signal.default_int_handler):
+                    previous[item] = current
+                    signal.signal(item, handler)
+        yield
+    except KeyboardInterrupt as error:
+        interrupt = error
+    finally:
+        try:
+            restore_signals(previous)
+        except KeyboardInterrupt as error:
+            interrupt = interrupt or error
+    if received and received[0] != signal.SIGINT:
+        for stream in (sys.stdout, sys.stderr):
+            with suppress(OSError, ValueError):
+                stream.flush()
+        os.kill(os.getpid(), received[0])
+    if interrupt is not None:
+        raise interrupt
 
 
 def _global_config() -> dict[str, object]:
@@ -101,7 +153,14 @@ def _run_all(args: argparse.Namespace) -> int:
     stages = parse_stages(args.stage)
     fail_fast = True if args.fail_fast else None
     results = []
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    cancel = threading.Event()
+    executor = ThreadPoolExecutor(max_workers=workers)
+
+    def stop() -> None:
+        cancel.set()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    try:
         futures = {
             executor.submit(
                 run,
@@ -111,6 +170,7 @@ def _run_all(args: argparse.Namespace) -> int:
                 progress_repo=True,
                 stages=stages,
                 fail_fast=fail_fast,
+                cancel=cancel,
             ): repo
             for repo in repos
         }
@@ -121,6 +181,9 @@ def _run_all(args: argparse.Namespace) -> int:
             except Exception as error:
                 results.append(_error_result(repo.name, error))
                 print(Redactor().redact(f"警告: {repo.name}: {error}"), file=sys.stderr)
+    finally:
+        # 中断時は待機中を始めず、実行中は止めて after が終わるまで待つ。集計は出さない。
+        run_shielded(stop)
     summary = _publish(results, args, config, latest=True)
     print(Redactor().redact(notify.render_markdown(summary)), end="")
     return 0 if summary["status"] == "success" else 1
@@ -448,6 +511,12 @@ def _cron_command(_args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    with _signals_as_interrupt():
+        return _dispatch(args)
+    return 1
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     try:
         handler = {
             "run": _run_command,
