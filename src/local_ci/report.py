@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from local_ci.process import gh, git
 from local_ci.security import Redactor
 
 MARKER = "<!-- local-ci -->"
@@ -31,12 +32,7 @@ def _comment_pages(value: str) -> list[dict[str, object]]:
 
 
 def _remote(repo: Path) -> str:
-    value = subprocess.run(
-        ["git", "-C", str(repo), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+    value = git(repo, "remote", "get-url", "--", "origin")
     match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", value)
     if not match:
         raise ValueError("GitHub の origin が見つかりません")
@@ -92,11 +88,8 @@ class Reporter:
             if self.dry_run:
                 print(self.redactor.redact("送信予定: gh " + " ".join(args)))
                 return None
-            result = subprocess.run(
-                ["gh", *args], cwd=self.repo, capture_output=True, text=True, check=True
-            )
-            return result.stdout
-        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            return gh(self.repo, *args)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
             print(
                 self.redactor.redact(f"警告: GitHub 報告に失敗しました: {error}"), file=sys.stderr
             )
@@ -107,7 +100,7 @@ class Reporter:
             return
         try:
             endpoint = f"repos/{self._owner_repo()}/statuses/{self.sha}"
-        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
             print(
                 self.redactor.redact(f"警告: GitHub 報告に失敗しました: {error}"), file=sys.stderr
             )
@@ -130,7 +123,7 @@ class Reporter:
             return
         try:
             owner_repo = self._owner_repo()
-        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
             print(
                 self.redactor.redact(f"警告: GitHub 報告に失敗しました: {error}"), file=sys.stderr
             )

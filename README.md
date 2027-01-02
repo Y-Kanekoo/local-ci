@@ -1,6 +1,6 @@
 # local-ci
 
-GitHub Actions の実行枠に依存せず、macOS 上の専用 git worktree で CI ジョブを実行します。既定では現在の `HEAD` コミットを対象にし、未コミットの変更は含めません。実行後に作成した worktree を削除し、作業中のチェックアウトのファイル、HEAD、index を変更しません。
+GitHub Actions の実行枠に依存せず、macOS 上の専用 git worktree で CI ジョブを実行します。既定では現在の `HEAD` コミットを対象にし、未コミットの変更は含めません。実行後に作成した worktree を削除し、作業中のチェックアウトのファイル、HEAD、index、ブランチを変更しません。git フックの中から起動しても同じです（`GIT_DIR` や `GIT_INDEX_FILE` など、対象リポジトリを変える 16 個の環境変数を、`local-ci` の git / gh とジョブの両方から除きます。`GIT_SSH_COMMAND` や `GIT_CONFIG_*` など認証に使う変数は残します）。
 
 ## インストール
 
@@ -168,7 +168,7 @@ local-ci compare . --base <修正前のSHA> --stage static,unit --output compare
 
 ## 結果と GitHub 報告
 
-ログ、`result.json`、`summary.md` は `~/.local-ci/runs/<repo>/<日時>-<sha7>/` に保存します。`local-ci logs <repo>` は最新の summary を表示します。`--report status` は `local-ci/<ジョブ名>` と `local-ci/overall` の commit status を `gh api` で送信します。`--report comment` は PR にサマリと失敗ログ末尾 40 行をコメントし、同じマーカーのコメントがあれば編集します。既定は `--report none` です。`--dry-run-report` は送信内容を表示します。gh の失敗はジョブ結果を変えません。
+ログ、`result.json`、`summary.md` は `~/.local-ci/runs/<repo>/<日時>-<sha7>/` に保存します。`local-ci logs <repo>` は最新の summary を表示します。`--report status` は `local-ci/<ジョブ名>` と `local-ci/overall` の commit status を `gh api` で送信します。`--report comment` は PR にサマリと失敗ログ末尾 40 行をコメントし、同じマーカーのコメントがあれば編集します。既定は `--report none` です。`--dry-run-report` は送信内容を表示します。gh の失敗と 30 秒を超えた応答待ちは、理由（マスク済み）を警告に表示し、ジョブ結果を変えません。
 
 ## 集計の出力（ファイル / Discord）
 

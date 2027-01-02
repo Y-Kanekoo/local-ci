@@ -16,7 +16,7 @@ import yaml
 from local_ci import compare as compare_module
 from local_ci import notify
 from local_ci.config import STAGES, parse_stages
-from local_ci.process import fetch_commit, validate_fetch_ref
+from local_ci.process import fetch_commit, gh, validate_fetch_ref
 from local_ci.runner import home, plan, run
 from local_ci.security import Redactor
 
@@ -135,15 +135,8 @@ def _watch_repo(
 ) -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     try:
-        output = subprocess.run(
-            ["gh", "pr", "list", "--json", "number,headRefOid,headRefName"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        prs = json.loads(output.stdout)
-    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        prs = json.loads(gh(repo, "pr", "list", "--json", "number,headRefOid,headRefName"))
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
         print(
             Redactor().redact(f"警告: {repo.name} の PR 取得に失敗: {error}"),
             file=sys.stderr,
@@ -169,7 +162,7 @@ def _watch_repo(
     for branch in branches:
         try:
             sha = fetch_commit(repo, branch)
-        except (OSError, subprocess.CalledProcessError) as error:
+        except (OSError, subprocess.SubprocessError) as error:
             print(
                 Redactor().redact(f"警告: {repo.name} の {branch} を取得できません: {error}"),
                 file=sys.stderr,
@@ -468,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
         }.get(args.command)
         if handler is not None:
             return handler(args)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(Redactor().redact(f"エラー: {error}"), file=sys.stderr)
         return 1
     return 1

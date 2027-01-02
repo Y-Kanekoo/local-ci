@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, TextIO
 
 from local_ci.config import STAGE_ORDER, STAGES, Config, Job, command_args, load_config
 from local_ci.notify import FAILED, stage_summary
-from local_ci.process import fetch_commit, git, local_commit, validate_ref
+from local_ci.process import clean_git_env, fetch_commit, gh, git, local_commit, validate_ref
 from local_ci.security import RESULT_KEYS, Redactor
 
 if TYPE_CHECKING:
@@ -68,14 +68,8 @@ def resolve_sha(repo: Path, ref: str | None = None, pr: int | None = None) -> tu
     if pr is not None:
         if pr <= 0:
             raise ValueError("--pr は正の整数で指定してください")
-        info = subprocess.run(
-            ["gh", "pr", "view", str(pr), "--json", "headRefOid"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        sha = validate_ref(json.loads(info.stdout)["headRefOid"])
+        info = json.loads(gh(repo, "pr", "view", str(pr), "--json", "headRefOid"))
+        sha = validate_ref(info["headRefOid"])
         try:
             return local_commit(repo, sha), f"PR #{pr}"
         except subprocess.CalledProcessError:
@@ -107,7 +101,7 @@ def _remove_virtualenv_from_path(env: dict[str, str]) -> None:
 
 
 def _child_env(job: Job) -> dict[str, str]:
-    env = dict(os.environ)
+    env = clean_git_env()
     _remove_virtualenv_from_path(env)
     for name in (
         "VIRTUAL_ENV",
